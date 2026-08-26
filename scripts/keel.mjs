@@ -1,0 +1,767 @@
+#!/usr/bin/env node
+// keel — the deterministic half of the harness.
+//
+// Judgment belongs to the agent. Counting, locating, and recording do not, so they
+// live here where they cannot be misremembered.
+//
+// Commands:
+//   keel probe               detect stack, package manager, and candidate commands
+//   keel contracts [--open]  inventory contract nodes by status
+//   keel untested [--json]   source files with no test file anywhere
+//   keel model               check MENTAL_MODEL.md is present, complete, and short
+//   keel unknowns            list every recorded UNKNOWN with its age
+//   keel mutation            read the mutation score from Stryker's report
+//   keel ledger <phase> <note...>   append a dated entry to .keel/ledger.md
+//   keel doctor              check the install is intact
+//
+// No dependencies. Node >= 18.
+
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { join, relative, resolve, sep } from 'node:path';
+
+// Every command here is long enough that someone will pipe it to `head`. When they
+// do, stdout closes mid-write and Node raises an unhandled EPIPE — which looks like a
+// crash in the tool rather than a closed pipe.
+process.stdout.on('error', (error) => {
+  if (error.code === 'EPIPE') process.exit(0);
+  throw error;
+});
+
+const ROOT = findRoot(process.cwd());
+const CONFIG_PATH = join(ROOT, '.keel', 'config.json');
+
+const STATUS = {
+  '[x]': { key: 'held', label: 'held', blurb: 'behaviour holds, proven by a test' },
+  '[ ]': { key: 'open', label: 'open', blurb: 'agreed behaviour, not yet built' },
+  '[~]': { key: 'deferred', label: 'deferred', blurb: 'agreed but consciously postponed' },
+  '[!]': { key: 'broken', label: 'broken', blurb: 'known not to hold' },
+};
+
+function findRoot(from) {
+  let dir = resolve(from);
+  for (;;) {
+    if (existsSync(join(dir, '.keel', 'config.json'))) return dir;
+    if (existsSync(join(dir, '.git'))) return dir;
+    const parent = resolve(dir, '..');
+    if (parent === dir) return resolve(from);
+    dir = parent;
+  }
+}
+
+function loadConfig() {
+  if (!existsSync(CONFIG_PATH)) return null;
+  try {
+    return JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+  } catch (error) {
+    fail(`.keel/config.json is not valid JSON: ${error.message}`);
+  }
+}
+
+function fail(message) {
+  process.stderr.write(`keel: ${message}\n`);
+  process.exit(1);
+}
+
+function walk(dir, hit, { skip = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', '.next', '.nx']) } = {}) {
+  if (!existsSync(dir)) return;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') && entry.name !== '.keel') continue;
+    if (skip.has(entry.name)) continue;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) walk(full, hit, { skip });
+    else hit(full);
+  }
+}
+
+// ---------------------------------------------------------------- probe
+
+function probe() {
+  const pkgPath = join(ROOT, 'package.json');
+  const pkg = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, 'utf8')) : null;
+
+  const packageManager =
+    existsSync(join(ROOT, 'pnpm-lock.yaml')) ? 'pnpm'
+    : existsSync(join(ROOT, 'yarn.lock')) ? 'yarn'
+    : existsSync(join(ROOT, 'bun.lockb')) ? 'bun'
+    : existsSync(join(ROOT, 'package-lock.json')) ? 'npm'
+    : existsSync(join(ROOT, 'requirements.txt')) || existsSync(join(ROOT, 'pyproject.toml')) ? 'python'
+    : existsSync(join(ROOT, 'go.mod')) ? 'go'
+    : existsSync(join(ROOT, 'Cargo.toml')) ? 'cargo'
+    : null;
+
+  const signals = {
+    nx: existsSync(join(ROOT, 'nx.json')),
+    turbo: existsSync(join(ROOT, 'turbo.json')),
+    workspaces: existsSync(join(ROOT, 'pnpm-workspace.yaml')) || Boolean(pkg?.workspaces),
+    husky: existsSync(join(ROOT, '.husky')),
+    githubActions: existsSync(join(ROOT, '.github', 'workflows')),
+    docker: existsSync(join(ROOT, 'docker-compose.yml')) || existsSync(join(ROOT, 'Dockerfile')),
+  };
+
+  // Sub-packages, so a monorepo reports its real surfaces rather than one blurred root.
+  const surfaces = [];
+  for (const base of ['apps', 'packages', 'libs', 'services']) {
+    const dir = join(ROOT, base);
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const sub = join(dir, entry.name, 'package.json');
+      if (!existsSync(sub)) continue;
+      const subPkg = JSON.parse(readFileSync(sub, 'utf8'));
+      surfaces.push({
+        name: entry.name,
+        package: subPkg.name ?? entry.name,
+        root: `${base}/${entry.name}`,
+        scripts: Object.keys(subPkg.scripts ?? {}),
+        testRunner: detectRunner(subPkg),
+      });
+    }
+  }
+
+  const testFiles = [];
+  walk(ROOT, (file) => {
+    if (/\.(spec|test)\.[cm]?[jt]sx?$/.test(file) || /_test\.go$/.test(file) || /(^|\/)test_[^/]+\.py$/.test(file)) {
+      testFiles.push(relative(ROOT, file));
+    }
+  });
+
+  const report = {
+    root: ROOT,
+    packageManager,
+    rootPackage: pkg?.name ?? null,
+    rootScripts: Object.keys(pkg?.scripts ?? {}),
+    signals,
+    surfaces,
+    testFileCount: testFiles.length,
+    testFileSample: testFiles.slice(0, 12),
+    keelInstalled: existsSync(CONFIG_PATH),
+  };
+  process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+}
+
+function detectRunner(pkg) {
+  const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
+  for (const candidate of ['vitest', 'jest', 'mocha', 'ava', '@playwright/test', 'node:test']) {
+    if (deps[candidate]) return candidate;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- contracts
+
+function parseContract(file) {
+  const text = readFileSync(file, 'utf8');
+  const nodes = [];
+  let frontmatter = {};
+
+  if (text.startsWith('---')) {
+    const end = text.indexOf('\n---', 3);
+    if (end !== -1) {
+      for (const line of text.slice(4, end).split('\n')) {
+        const match = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line.trim());
+        if (match) frontmatter[match[1]] = match[2].trim();
+      }
+    }
+  }
+
+  const lines = text.split('\n');
+  let group = null;
+  lines.forEach((line, index) => {
+    const heading = /^#{2,}\s+(.*)$/.exec(line);
+    if (heading) { group = heading[1].trim(); return; }
+
+    const node = /^(\s*)[-*]\s+(\[[x ~!]\])\s+(.*)$/.exec(line);
+    if (!node) return;
+    const [, indent, marker, rest] = node;
+    const status = STATUS[marker];
+    if (!status) return;
+
+    const deferReason = /\((?:deferred|defer):\s*([^)]*)\)/i.exec(rest);
+    const brokenReason = /\((?:broken|regression):\s*([^)]*)\)/i.exec(rest);
+
+    nodes.push({
+      file: relative(ROOT, file),
+      line: index + 1,
+      depth: Math.floor(indent.replace(/\t/g, '  ').length / 2),
+      group,
+      status: status.key,
+      text: rest.trim(),
+      reason: (deferReason?.[1] ?? brokenReason?.[1] ?? '').trim() || null,
+    });
+  });
+
+  return { file: relative(ROOT, file), frontmatter, nodes };
+}
+
+function contracts(argv) {
+  const config = loadConfig();
+  const dir = join(ROOT, config?.contracts ?? 'contracts');
+  if (!existsSync(dir)) fail(`no contracts directory at ${relative(ROOT, dir) || dir}. Run the install skill first.`);
+
+  const files = [];
+  walk(dir, (file) => { if (file.endsWith('.md') && !file.endsWith('README.md')) files.push(file); });
+  files.sort();
+
+  const parsed = files.map(parseContract);
+  const all = parsed.flatMap((entry) => entry.nodes);
+  const count = (key) => all.filter((node) => node.status === key).length;
+
+  const wantOpen = argv.includes('--open');
+  const wantJson = argv.includes('--json');
+
+  if (wantJson) {
+    process.stdout.write(`${JSON.stringify({ files: parsed, totals: tally(all) }, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`contracts in ${relative(ROOT, dir) || '.'}  (${parsed.length} file${parsed.length === 1 ? '' : 's'}, ${all.length} nodes)\n\n`);
+  for (const entry of parsed) {
+    const t = tally(entry.nodes);
+    const tests = entry.frontmatter.tests ? `  tests: ${entry.frontmatter.tests}` : '  tests: (none declared)';
+    process.stdout.write(`  ${entry.file}\n    held ${t.held}  open ${t.open}  deferred ${t.deferred}  broken ${t.broken}\n  ${tests}\n`);
+  }
+  process.stdout.write(`\n  TOTAL  held ${count('held')}  open ${count('open')}  deferred ${count('deferred')}  broken ${count('broken')}\n`);
+
+  const unexplained = all.filter((node) => (node.status === 'deferred' || node.status === 'broken') && !node.reason);
+  if (unexplained.length) {
+    process.stdout.write(`\n  ${unexplained.length} node(s) deferred or broken WITHOUT a reason — every one needs one:\n`);
+    for (const node of unexplained) process.stdout.write(`    ${node.file}:${node.line}  ${node.text}\n`);
+  }
+
+  if (wantOpen) {
+    const open = all.filter((node) => node.status === 'open' || node.status === 'broken');
+    process.stdout.write(`\n  work queue (${open.length}):\n`);
+    for (const node of open) {
+      process.stdout.write(`    ${node.file}:${node.line}  [${node.status}] ${node.group ? `${node.group} — ` : ''}${node.text}\n`);
+    }
+  }
+
+  process.exitCode = unexplained.length ? 1 : 0;
+}
+
+function tally(nodes) {
+  return {
+    held: nodes.filter((n) => n.status === 'held').length,
+    open: nodes.filter((n) => n.status === 'open').length,
+    deferred: nodes.filter((n) => n.status === 'deferred').length,
+    broken: nodes.filter((n) => n.status === 'broken').length,
+  };
+}
+
+// ---------------------------------------------------------------- untested
+
+const SOURCE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
+const TEST_FILE = /\.(spec|test)\.[cm]?[jt]sx?$/;
+
+/** Filename suffix conventions, which say more about risk than line count does. */
+function kindOf(path) {
+  const name = path.split('/').pop() ?? path;
+  for (const [suffix, kind] of [
+    ['.guard.', 'guard'], ['.controller.', 'controller'], ['.service.', 'service'],
+    ['.strategy.', 'strategy'], ['.middleware.', 'middleware'], ['.interceptor.', 'interceptor'],
+    ['.filter.', 'filter'], ['.pipe.', 'pipe'], ['.resolver.', 'resolver'],
+    ['.repository.', 'repository'], ['.util.', 'util'], ['.utils.', 'util'],
+    ['.dto.', 'dto'], ['.schema.', 'schema'], ['.config.', 'config'],
+    ['.module.', 'wiring'], ['.constants.', 'constants'], ['.types.', 'types'],
+    ['.hook.', 'hook'], ['.store.', 'store'], ['.api.', 'client'],
+  ]) {
+    if (name.includes(suffix)) return kind;
+  }
+  if (/^use[A-Z]/.test(name)) return 'hook';
+  if (/\.(tsx|jsx)$/.test(name)) return 'component';
+  if (name.startsWith('index.')) return 'barrel';
+  return 'module';
+}
+
+/** Carries no behaviour of its own, so an absent test is not a gap. */
+const INERT = new Set(['dto', 'types', 'constants', 'barrel', 'wiring', 'schema']);
+
+function untested(argv) {
+  const config = loadConfig();
+  const surfaces = config?.surfaces?.length
+    ? config.surfaces
+    : [{ name: 'repo', root: '.' }];
+
+  // Every test file in the repo, indexed by the basename it appears to cover, so a
+  // test living far from its subject still counts.
+  const testedNames = new Set();
+  let testFileCount = 0;
+  walk(ROOT, (file) => {
+    if (!TEST_FILE.test(file)) return;
+    testFileCount += 1;
+    const base = (file.split('/').pop() ?? '').replace(TEST_FILE, '');
+    testedNames.add(base);
+  });
+
+  const report = [];
+  for (const surface of surfaces) {
+    const root = join(ROOT, surface.root);
+    if (!existsSync(root)) continue;
+    const files = [];
+    walk(root, (file) => {
+      if (!SOURCE_EXT.test(file) || TEST_FILE.test(file)) return;
+      if (file.endsWith('.d.ts')) return;
+      // Generated output is not hand-written behaviour.
+      if (/\.(gen|generated)\.[cm]?[jt]sx?$/.test(file)) return;
+      const rel = relative(ROOT, file);
+      // Test scaffolding and generated SQL are not product source.
+      for (const segment of ['dist', 'migrations', 'test', 'tests', '__tests__', '__mocks__', 'e2e', 'fixtures']) {
+        if (rel.split(sep).includes(segment)) return;
+      }
+      const base = (file.split('/').pop() ?? '').replace(SOURCE_EXT, '');
+      if (testedNames.has(base)) return;
+      const text = readFileSync(file, 'utf8');
+      files.push({
+        file: rel,
+        loc: text.split('\n').filter((line) => line.trim() && !line.trim().startsWith('//')).length,
+        kind: kindOf(rel),
+        exports: (text.match(/^export /gm) ?? []).length,
+      });
+    });
+    const behavioural = files.filter((f) => !INERT.has(f.kind));
+    behavioural.sort((a, b) => b.loc - a.loc);
+    report.push({
+      surface: surface.name,
+      root: surface.root,
+      untested: behavioural,
+      inertSkipped: files.length - behavioural.length,
+    });
+  }
+
+  if (argv.includes('--json')) {
+    process.stdout.write(`${JSON.stringify({ testFileCount, surfaces: report }, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`untested source files  (${testFileCount} test files found repo-wide)\n`);
+  process.stdout.write(`inert kinds (dto, types, constants, barrels, DI wiring, schema) are excluded — they carry no behaviour\n`);
+  for (const entry of report) {
+    const total = entry.untested.reduce((sum, f) => sum + f.loc, 0);
+    process.stdout.write(`\n  ${entry.surface} (${entry.root}) — ${entry.untested.length} untested, ${total} loc, ${entry.inertSkipped} inert skipped\n`);
+    for (const f of entry.untested.slice(0, 40)) {
+      process.stdout.write(`    ${String(f.loc).padStart(5)} loc  ${f.kind.padEnd(11)} ${f.file}\n`);
+    }
+    if (entry.untested.length > 40) {
+      process.stdout.write(`    ... and ${entry.untested.length - 40} more (use --json for all)\n`);
+    }
+  }
+  process.stdout.write('\nLine count is a proxy for nothing. Rank these by what breaks if they are wrong.\n');
+}
+
+// ---------------------------------------------------------------- model
+
+const MODEL_SECTIONS = [
+  ['what this system is for', 'purpose and who it serves'],
+  ['vocabulary', 'domain nouns, especially the dangerously similar ones'],
+  ['invariants', 'truths no change may violate'],
+  ['the shape', 'layers and the allowed direction of dependency'],
+  ['decisions', 'load-bearing choices and the reasons behind them'],
+  ['sharp edges', 'what is fragile, and what to read first'],
+  ['deliberately does not do', 'scope boundaries'],
+];
+
+const MODEL_SOFT_LIMIT = 200;
+
+function modelPath() {
+  const config = loadConfig();
+  return join(ROOT, config?.mentalModel ?? 'MENTAL_MODEL.md');
+}
+
+/** Structural check only. Whether the content is *true* is the agent's problem. */
+function inspectModel() {
+  const file = modelPath();
+  if (!existsSync(file)) return { missing: true, file: relative(ROOT, file) };
+
+  const text = readFileSync(file, 'utf8');
+  const lines = text.split('\n');
+  const headings = lines
+    .filter((line) => /^#{1,3}\s/.test(line))
+    .map((line) => line.replace(/^#+\s*/, '').toLowerCase());
+
+  const missing = MODEL_SECTIONS.filter(
+    ([key]) => !headings.some((heading) => heading.includes(key)),
+  );
+  const unknowns = (text.match(/^\s*>\s*UNKNOWN:/gim) ?? []).length;
+
+  return {
+    file: relative(ROOT, file),
+    lines: lines.length,
+    overLimit: lines.length > MODEL_SOFT_LIMIT,
+    sections: MODEL_SECTIONS.length - missing.length,
+    missing,
+    unknowns,
+    imported: importedByConventions(),
+  };
+}
+
+/** The model only steers if something pulls it into context automatically. */
+function importedByConventions() {
+  for (const name of ['CLAUDE.md', 'AGENTS.md']) {
+    const file = join(ROOT, name);
+    if (!existsSync(file)) continue;
+    const text = readFileSync(file, 'utf8');
+    if (/^@[^\s]*MENTAL_MODEL\.md/m.test(text)) return name;
+  }
+  return null;
+}
+
+function model() {
+  const report = inspectModel();
+  if (report.missing === true) {
+    process.stdout.write(`keel model — no mental model at ${report.file}\n\nRun /keel:install or /keel:bootstrap to create one.\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  process.stdout.write(`keel model — ${report.file}\n\n`);
+  process.stdout.write(`  ${report.sections}/${MODEL_SECTIONS.length} sections present\n`);
+  process.stdout.write(`  ${report.lines} lines (soft limit ${MODEL_SOFT_LIMIT})\n`);
+  process.stdout.write(`  ${report.unknowns} recorded unknown${report.unknowns === 1 ? '' : 's'}\n`);
+  process.stdout.write(
+    report.imported
+      ? `  imported by ${report.imported}, so it reaches context automatically\n`
+      : `  NOT imported by CLAUDE.md or AGENTS.md — nothing pulls it into context\n`,
+  );
+
+  const problems = [];
+  for (const [key, blurb] of report.missing) {
+    problems.push(`missing section "${key}" — ${blurb}`);
+  }
+  if (report.overLimit) {
+    problems.push(`${report.lines} lines is past the ${MODEL_SOFT_LIMIT}-line soft limit — it has probably absorbed material belonging in code, contracts, or CLAUDE.md`);
+  }
+  if (!report.imported) {
+    problems.push('add a line `@MENTAL_MODEL.md` to CLAUDE.md (or AGENTS.md) so it is always in context');
+  }
+
+  if (problems.length) {
+    process.stdout.write('\n');
+    for (const problem of problems) process.stdout.write(`  FAIL  ${problem}\n`);
+    process.stdout.write(`\n${problems.length} problem(s).\n`);
+  } else {
+    process.stdout.write('\nhealthy.\n');
+  }
+  process.exitCode = problems.length ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- unknowns
+
+const UNKNOWN_DEFAULT_PATHS = ['MENTAL_MODEL.md', 'contracts', 'docs'];
+const UNKNOWN_DEFAULT_MAX_AGE = 30;
+
+/**
+ * An unknown is a blockquote that opens with `> UNKNOWN:` and runs until the
+ * blockquote ends, so a multi-line question stays one item.
+ */
+function collectUnknowns() {
+  const config = loadConfig();
+  const roots = config?.unknowns?.paths ?? UNKNOWN_DEFAULT_PATHS;
+
+  const files = [];
+  for (const entry of roots) {
+    const full = join(ROOT, entry);
+    if (!existsSync(full)) continue;
+    if (statSync(full).isDirectory()) walk(full, (file) => { if (file.endsWith('.md')) files.push(file); });
+    else files.push(full);
+  }
+  files.sort();
+
+  const found = [];
+  for (const file of files) {
+    const lines = readFileSync(file, 'utf8').split('\n');
+    for (let index = 0; index < lines.length; index += 1) {
+      if (!/^\s*>\s*UNKNOWN:/i.test(lines[index])) continue;
+      const parts = [lines[index].replace(/^\s*>\s*UNKNOWN:\s*/i, '')];
+      let cursor = index + 1;
+      while (cursor < lines.length && /^\s*>/.test(lines[cursor]) && !/^\s*>\s*UNKNOWN:/i.test(lines[cursor])) {
+        parts.push(lines[cursor].replace(/^\s*>\s*/, ''));
+        cursor += 1;
+      }
+      found.push({
+        file: relative(ROOT, file),
+        line: index + 1,
+        question: parts.join(' ').replace(/\s+/g, ' ').trim(),
+        section: sectionAt(lines, index),
+        ageDays: blameAgeDays(file, index + 1),
+      });
+      index = cursor - 1;
+    }
+  }
+  return found;
+}
+
+/** Nearest preceding heading — the domain the question belongs to. */
+function sectionAt(lines, index) {
+  for (let cursor = index; cursor >= 0; cursor -= 1) {
+    const heading = /^#{1,4}\s+(.*)$/.exec(lines[cursor]);
+    if (heading) return heading[1].trim();
+  }
+  return null;
+}
+
+/**
+ * Age comes from git blame, so nobody has to remember to date an unknown.
+ * Returns null when the line is not committed yet (or git is unavailable).
+ */
+function blameAgeDays(file, line) {
+  try {
+    const out = execFileSync(
+      'git',
+      ['blame', '-L', `${line},${line}`, '--porcelain', '--', file],
+      { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    const stamp = /^author-time (\d+)$/m.exec(out);
+    if (!stamp) return null;
+    const seconds = Number(stamp[1]);
+    return Math.floor((Date.now() / 1000 - seconds) / 86400);
+  } catch {
+    return null;
+  }
+}
+
+function unknowns(argv) {
+  const config = loadConfig();
+  const maxAge = config?.unknowns?.maxAgeDays ?? UNKNOWN_DEFAULT_MAX_AGE;
+  const found = collectUnknowns();
+
+  if (argv.includes('--json')) {
+    process.stdout.write(`${JSON.stringify({ maxAgeDays: maxAge, unknowns: found }, null, 2)}\n`);
+    process.exitCode = found.some((u) => (u.ageDays ?? 0) > maxAge) ? 1 : 0;
+    return;
+  }
+
+  if (!found.length) {
+    process.stdout.write('no recorded unknowns.\n\nThat is either a well-understood project or an under-questioned one.\n');
+    return;
+  }
+
+  const stale = found.filter((u) => (u.ageDays ?? 0) > maxAge);
+  process.stdout.write(`${found.length} unanswered question${found.length === 1 ? '' : 's'} (stale after ${maxAge} days)\n\n`);
+
+  for (const item of found) {
+    const age = item.ageDays === null ? 'uncommitted' : `${item.ageDays}d`;
+    const flag = (item.ageDays ?? 0) > maxAge ? ' STALE' : '';
+    process.stdout.write(`  ${item.file}:${item.line}  [${age}]${flag}\n`);
+    if (item.section) process.stdout.write(`    under: ${item.section}\n`);
+    process.stdout.write(`    ${item.question}\n\n`);
+  }
+
+  if (stale.length) {
+    process.stdout.write(`${stale.length} of these have gone unanswered for more than ${maxAge} days.\n`);
+    process.stdout.write('Ask the operator now, or record why the question can wait.\n');
+  }
+  process.exitCode = stale.length ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- mutation
+
+/**
+ * Reads Stryker's JSON report rather than its console output, so a score is a
+ * fact read off disk instead of a number an agent recalls.
+ */
+function readMutationReport(file) {
+  const data = JSON.parse(readFileSync(file, 'utf8'));
+  const tally = { killed: 0, timeout: 0, survived: 0, noCoverage: 0, ignored: 0, error: 0 };
+  const weakest = [];
+
+  for (const [name, entry] of Object.entries(data.files ?? {})) {
+    const local = { killed: 0, timeout: 0, survived: 0, noCoverage: 0 };
+    for (const mutant of entry.mutants ?? []) {
+      switch (mutant.status) {
+        case 'Killed': tally.killed += 1; local.killed += 1; break;
+        case 'Timeout': tally.timeout += 1; local.timeout += 1; break;
+        case 'Survived': tally.survived += 1; local.survived += 1; break;
+        case 'NoCoverage': tally.noCoverage += 1; local.noCoverage += 1; break;
+        case 'Ignored': tally.ignored += 1; break;
+        default: tally.error += 1; break;
+      }
+    }
+    const denominator = local.killed + local.timeout + local.survived + local.noCoverage;
+    if (denominator) {
+      weakest.push({ file: name, score: ((local.killed + local.timeout) / denominator) * 100, mutants: denominator });
+    }
+  }
+
+  const denominator = tally.killed + tally.timeout + tally.survived + tally.noCoverage;
+  const covered = tally.killed + tally.timeout + tally.survived;
+  weakest.sort((a, b) => a.score - b.score || b.mutants - a.mutants);
+
+  return {
+    score: denominator ? ((tally.killed + tally.timeout) / denominator) * 100 : null,
+    coveredScore: covered ? ((tally.killed + tally.timeout) / covered) * 100 : null,
+    tally,
+    weakest: weakest.slice(0, 10),
+  };
+}
+
+function mutation(argv) {
+  const config = loadConfig();
+  const settings = config?.mutation;
+  if (!settings?.reports?.length) {
+    fail('no mutation reports configured. Add `mutation.reports` to .keel/config.json.');
+  }
+  const threshold = settings.threshold ?? 70;
+
+  const results = [];
+  for (const report of settings.reports) {
+    const file = join(ROOT, report.file);
+    if (!existsSync(file)) {
+      results.push({ surface: report.surface, missing: report.file });
+      continue;
+    }
+    results.push({ surface: report.surface, file: report.file, ...readMutationReport(file) });
+  }
+
+  if (argv.includes('--json')) {
+    process.stdout.write(`${JSON.stringify({ threshold, results }, null, 2)}\n`);
+  } else {
+    process.stdout.write(`mutation score (threshold ${threshold}%)\n\n`);
+    for (const result of results) {
+      if (result.missing) {
+        process.stdout.write(`  ${result.surface}: no report at ${result.missing} — has Stryker been run?\n`);
+        continue;
+      }
+      const baseline = settings.baseline?.[result.surface];
+      const verdict = result.score >= threshold ? 'pass' : 'below target';
+      process.stdout.write(`  ${result.surface}: ${result.score.toFixed(2)}%  (${verdict} — target ${threshold}%)\n`);
+      if (typeof baseline === 'number') {
+        const delta = result.score - baseline;
+        const direction = delta >= 0 ? 'up' : 'DOWN';
+        process.stdout.write(`    ratchet: baseline ${baseline.toFixed(2)}% → ${direction} ${Math.abs(delta).toFixed(2)} points\n`);
+      }
+      const ceiling = result.tally.killed + result.tally.timeout + result.tally.survived + result.tally.noCoverage;
+      if (ceiling) {
+        process.stdout.write(`    ceiling today ${(((ceiling - result.tally.noCoverage) / ceiling) * 100).toFixed(2)}% — no threshold above this is reachable until untested files get tests\n`);
+      }
+      process.stdout.write(`    covered-only ${result.coveredScore.toFixed(2)}%  —  killed ${result.tally.killed}, timeout ${result.tally.timeout}, survived ${result.tally.survived}, no coverage ${result.tally.noCoverage}\n`);
+      if (result.weakest.length) {
+        process.stdout.write('    weakest files:\n');
+        for (const item of result.weakest.slice(0, 5)) {
+          process.stdout.write(`      ${item.score.toFixed(0).padStart(3)}%  ${item.file.replace(`${ROOT}/`, '')} (${item.mutants} mutants)\n`);
+        }
+      }
+    }
+    process.stdout.write('\nA score is a fact read from the report, not a claim. The survivors are the interesting part.\n');
+  }
+
+  // A full-suite score below the target is expected on a repo with untested areas and
+  // is not a failure. Regressing below the recorded baseline is.
+  const tolerance = settings.ratchetTolerance ?? 0.5;
+  const regressed = results.filter((r) => {
+    const baseline = settings.baseline?.[r.surface];
+    return !r.missing && typeof baseline === 'number' && r.score < baseline - tolerance;
+  });
+  if (regressed.length) {
+    process.stdout.write('\n');
+    for (const r of regressed) {
+      process.stdout.write(`  RATCHET BROKEN  ${r.surface} fell from ${settings.baseline[r.surface].toFixed(2)}% to ${r.score.toFixed(2)}%\n`);
+    }
+  }
+  process.exitCode = regressed.length ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- ledger
+
+function ledger(argv) {
+  const [phase, ...rest] = argv;
+  const note = rest.join(' ').trim();
+  const phases = ['contract', 'plan', 'tdd', 'verify', 'review', 'note'];
+  if (!phase || !phases.includes(phase.toLowerCase())) {
+    fail(`ledger needs a phase (${phases.join(', ')}) and a note. Got: ${argv.join(' ') || '(nothing)'}`);
+  }
+  if (!note) fail('ledger needs a note describing what actually happened.');
+
+  const dir = join(ROOT, '.keel');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'ledger.md');
+  if (!existsSync(file)) {
+    writeFileSync(file, '# Keel ledger\n\nAppend-only record of which gates each change actually passed.\n\n');
+  }
+  const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+  appendFileSync(file, `- ${stamp}  **${phase.toUpperCase()}**  ${note}\n`);
+  process.stdout.write(`recorded in ${relative(ROOT, file)}\n`);
+}
+
+// ---------------------------------------------------------------- doctor
+
+function doctor() {
+  const problems = [];
+  const notes = [];
+
+  const config = loadConfig();
+  if (!config) problems.push('no .keel/config.json — this project has not been installed yet');
+
+  if (config) {
+    const dir = join(ROOT, config.contracts ?? 'contracts');
+    if (!existsSync(dir)) problems.push(`contracts directory missing: ${config.contracts ?? 'contracts'}`);
+    const commands = config.commands ?? {};
+    for (const required of ['test', 'lint']) {
+      if (!commands[required]) problems.push(`config.commands.${required} is not set — verify cannot prove anything without it`);
+    }
+    for (const [name, command] of Object.entries(commands)) notes.push(`command.${name}: ${command}`);
+    for (const surface of config.surfaces ?? []) {
+      if (!existsSync(join(ROOT, surface.root))) problems.push(`surface "${surface.name}" points at a missing path: ${surface.root}`);
+    }
+  }
+
+  const modelReport = inspectModel();
+  if (modelReport.missing === true) {
+    problems.push(`no mental model at ${modelReport.file} — run /keel:install to create one`);
+  } else {
+    notes.push(`mental model: ${modelReport.sections}/${MODEL_SECTIONS.length} sections, ${modelReport.lines} lines, ${modelReport.unknowns} unknown(s)`);
+    if (modelReport.missing.length) problems.push(`mental model missing ${modelReport.missing.length} section(s) — run \`keel model\` for the list`);
+    if (modelReport.overLimit) problems.push(`mental model is ${modelReport.lines} lines, past the ${MODEL_SOFT_LIMIT}-line soft limit`);
+    if (!modelReport.imported) problems.push('mental model is not imported by CLAUDE.md or AGENTS.md — nothing pulls it into context');
+  }
+
+  const openQuestions = collectUnknowns();
+  const maxAge = config?.unknowns?.maxAgeDays ?? UNKNOWN_DEFAULT_MAX_AGE;
+  const staleQuestions = openQuestions.filter((u) => (u.ageDays ?? 0) > maxAge);
+  notes.push(`unknowns: ${openQuestions.length} unanswered`);
+  if (staleQuestions.length) {
+    problems.push(`${staleQuestions.length} unknown(s) unanswered for more than ${maxAge} days — run \`keel unknowns\``);
+  }
+
+  if (existsSync(join(ROOT, '.keel', 'ledger.md'))) {
+    const lines = readFileSync(join(ROOT, '.keel', 'ledger.md'), 'utf8').split('\n').filter((l) => l.startsWith('- '));
+    notes.push(`ledger: ${lines.length} entries, last was ${lines.at(-1)?.slice(2) ?? 'none'}`);
+  } else {
+    notes.push('ledger: empty (no gates recorded yet)');
+  }
+
+  process.stdout.write(`keel doctor — ${ROOT}\n\n`);
+  for (const note of notes) process.stdout.write(`  ok    ${note}\n`);
+  for (const problem of problems) process.stdout.write(`  FAIL  ${problem}\n`);
+  process.stdout.write(problems.length ? `\n${problems.length} problem(s).\n` : '\nhealthy.\n');
+  process.exitCode = problems.length ? 1 : 0;
+}
+
+// ---------------------------------------------------------------- dispatch
+
+const [command, ...argv] = process.argv.slice(2);
+switch (command) {
+  case 'probe': probe(); break;
+  case 'contracts': contracts(argv); break;
+  case 'untested': untested(argv); break;
+  case 'model': model(); break;
+  case 'unknowns': unknowns(argv); break;
+  case 'mutation': mutation(argv); break;
+  case 'ledger': ledger(argv); break;
+  case 'doctor': doctor(); break;
+  default:
+    process.stdout.write(`keel — the deterministic half of the harness
+
+  keel probe                  detect stack, package manager, surfaces, candidate commands
+  keel contracts [--open]     inventory contract nodes by status (--json for machine output)
+  keel untested [--json]      source files with no test file anywhere, by surface
+  keel model                  check MENTAL_MODEL.md is present, complete, and short
+  keel unknowns [--json]      every recorded UNKNOWN, with how long it has gone unanswered
+  keel mutation [--json]      mutation score per surface, against the configured threshold
+  keel ledger <phase> <note>  append a dated entry to .keel/ledger.md
+  keel doctor                 check the install is intact
+
+Judgment belongs to the agent. This tool only counts, locates, and records.
+`);
+    process.exitCode = command ? 1 : 0;
+}
