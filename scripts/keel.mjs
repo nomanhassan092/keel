@@ -19,6 +19,7 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Every command here is long enough that someone will pipe it to `head`. When they
 // do, stdout closes mid-write and Node raises an unhandled EPIPE — which looks like a
@@ -140,7 +141,7 @@ function probe() {
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }
 
-function detectRunner(pkg) {
+export function detectRunner(pkg) {
   const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
   for (const candidate of ['vitest', 'jest', 'mocha', 'ava', '@playwright/test', 'node:test']) {
     if (deps[candidate]) return candidate;
@@ -150,7 +151,7 @@ function detectRunner(pkg) {
 
 // ---------------------------------------------------------------- contracts
 
-function parseContract(file) {
+export function parseContract(file) {
   const text = readFileSync(file, 'utf8');
   const nodes = [];
   let frontmatter = {};
@@ -240,7 +241,7 @@ function contracts(argv) {
   process.exitCode = unexplained.length ? 1 : 0;
 }
 
-function tally(nodes) {
+export function tally(nodes) {
   return {
     held: nodes.filter((n) => n.status === 'held').length,
     open: nodes.filter((n) => n.status === 'open').length,
@@ -255,7 +256,7 @@ const SOURCE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const TEST_FILE = /\.(spec|test)\.[cm]?[jt]sx?$/;
 
 /** Filename suffix conventions, which say more about risk than line count does. */
-function kindOf(path) {
+export function kindOf(path) {
   const name = path.split('/').pop() ?? path;
   for (const [suffix, kind] of [
     ['.guard.', 'guard'], ['.controller.', 'controller'], ['.service.', 'service'],
@@ -369,7 +370,7 @@ function modelPath() {
 }
 
 /** Structural check only. Whether the content is *true* is the agent's problem. */
-function inspectModel() {
+export function inspectModel() {
   const file = modelPath();
   if (!existsSync(file)) return { missing: true, file: relative(ROOT, file) };
 
@@ -454,7 +455,7 @@ const UNKNOWN_DEFAULT_MAX_AGE = 30;
  * An unknown is a blockquote that opens with `> UNKNOWN:` and runs until the
  * blockquote ends, so a multi-line question stays one item.
  */
-function collectUnknowns() {
+export function collectUnknowns() {
   const config = loadConfig();
   const roots = config?.unknowns?.paths ?? UNKNOWN_DEFAULT_PATHS;
 
@@ -492,7 +493,7 @@ function collectUnknowns() {
 }
 
 /** Nearest preceding heading — the domain the question belongs to. */
-function sectionAt(lines, index) {
+export function sectionAt(lines, index) {
   for (let cursor = index; cursor >= 0; cursor -= 1) {
     const heading = /^#{1,4}\s+(.*)$/.exec(lines[cursor]);
     if (heading) return heading[1].trim();
@@ -560,7 +561,7 @@ function unknowns(argv) {
  * Reads Stryker's JSON report rather than its console output, so a score is a
  * fact read off disk instead of a number an agent recalls.
  */
-function readMutationReport(file) {
+export function readMutationReport(file) {
   const data = JSON.parse(readFileSync(file, 'utf8'));
   const tally = { killed: 0, timeout: 0, survived: 0, noCoverage: 0, ignored: 0, error: 0 };
   const weakest = [];
@@ -739,8 +740,13 @@ function doctor() {
 
 // ---------------------------------------------------------------- dispatch
 
+// Only dispatch when invoked as a command. Importing this module — which the
+// engine's own tests do — must not execute anything.
+const invokedAsCommand =
+  process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
 const [command, ...argv] = process.argv.slice(2);
-switch (command) {
+if (invokedAsCommand) switch (command) {
   case 'probe': probe(); break;
   case 'contracts': contracts(argv); break;
   case 'untested': untested(argv); break;
