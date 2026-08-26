@@ -1,0 +1,10 @@
+{
+  "contracts": "contracts",
+  "commands": {
+    "lint": "node --check scripts/keel.mjs",
+    "test": "node --test \"scripts/**/*.test.mjs\""
+  },
+  "surfaces": [
+    { "name": "engine", "root": "scripts", "tests": "scripts/**/*.test.mjs" }
+  ]
+}
