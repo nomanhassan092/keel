@@ -130,11 +130,17 @@ work queue entries but that no single test could ever prove.
 
 ## Ledger entries that can be read back
 
-- [ ] `--domain` and `--nodes` are recorded as structured fields and render as a bracketed prefix before the note
-- [ ] an entry written without those flags renders exactly as it does today — every existing ledger in every consuming repo stays valid (mental model §1: formats stay backward-compatible across 0.x)
-- [ ] entries written before this change parse: an unstructured note yields the same stamp, phase and note, with no fields
-- [ ] `keel ledger --json` emits every entry parsed into stamp, phase, fields and note
-- [ ] `keel ledger` with no arguments lists recent entries instead of failing
+Closed 2026-08-27. RED witnessed with `keel mutate`: dropping the field-shape guard
+(so a note opening with a parenthesis is eaten as fields), rendering empty fields,
+and breaking the phase round-trip were each killed. Writing the tests caught a real
+inconsistency first — the field prefix used one space where the rest of the line
+uses two.
+
+- [x] `--domain` and `--nodes` are recorded as structured fields and render as a bracketed prefix before the note
+- [x] an entry written without those flags renders exactly as it does today — every existing ledger in every consuming repo stays valid (mental model §1: formats stay backward-compatible across 0.x)
+- [x] entries written before this change parse: an unstructured note yields the same stamp, phase and note, with no fields
+- [x] `keel ledger --json` emits every entry parsed into stamp, phase, fields and note
+- [x] `keel ledger` with no arguments lists recent entries instead of failing
 
 ## Not yet contracted
 

@@ -806,8 +806,80 @@ function mutate(argv) {
 
 // ---------------------------------------------------------------- ledger
 
+/**
+ * One ledger line. Fields render as a bracketed prefix so a line stays readable as
+ * prose; a bare entry renders exactly as it always has, because every consuming
+ * repo already holds ledgers written without them.
+ */
+export function formatLedgerEntry({ stamp, phase, fields = {}, note }) {
+  const pairs = Object.entries(fields).filter(([, value]) => value !== undefined && value !== '');
+  // Two spaces, matching the separator the rest of the line uses.
+  const prefix = pairs.length ? `(${pairs.map(([k, v]) => `${k}: ${v}`).join('; ')})  ` : '';
+  return `- ${stamp}  **${phase.toUpperCase()}**  ${prefix}${note}`;
+}
+
+/**
+ * Reads a line back. Entries written before fields existed parse the same way, with
+ * no fields — formats stay backward-compatible across 0.x in both directions.
+ */
+export function parseLedgerEntry(line) {
+  const match = /^-\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s+\*\*([A-Z]+)\*\*\s+(.*)$/.exec(line);
+  if (!match) return null;
+  const [, stamp, phase, remainder] = match;
+  const fields = {};
+  let note = remainder;
+  const fieldMatch = /^\(([^)]*)\)\s+([\s\S]*)$/.exec(remainder);
+  if (fieldMatch && /^[a-z][\w-]*:/.test(fieldMatch[1].trim())) {
+    for (const pair of fieldMatch[1].split(';')) {
+      const [key, ...rest] = pair.split(':');
+      if (rest.length) fields[key.trim()] = rest.join(':').trim();
+    }
+    note = fieldMatch[2];
+  }
+  return { stamp, phase: phase.toLowerCase(), fields, note };
+}
+
+function ledgerEntries() {
+  const file = join(ROOT, '.keel', 'ledger.md');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .map(parseLedgerEntry)
+    .filter(Boolean);
+}
+
 function ledger(argv) {
-  const [phase, ...rest] = argv;
+  // No arguments at all reads the ledger back, rather than failing at someone who
+  // typed `keel ledger` to see what is in it.
+  if (!argv.length || argv[0] === '--json') {
+    const entries = ledgerEntries();
+    if (argv[0] === '--json') {
+      process.stdout.write(`${JSON.stringify({ entries }, null, 2)}\n`);
+      return;
+    }
+    if (!entries.length) {
+      process.stdout.write('no ledger entries yet.\n');
+      return;
+    }
+    process.stdout.write(`${entries.length} ledger entries — most recent last\n\n`);
+    for (const entry of entries.slice(-10)) {
+      const fields = Object.entries(entry.fields).map(([k, v]) => `${k}=${v}`).join(' ');
+      process.stdout.write(`  ${entry.stamp}  ${entry.phase.toUpperCase().padEnd(8)} ${fields ? `${fields}  ` : ''}${entry.note.slice(0, 90)}${entry.note.length > 90 ? '…' : ''}\n`);
+    }
+    return;
+  }
+
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--domain' || argv[i] === '--nodes') {
+      flags[argv[i].slice(2)] = argv[i + 1];
+      i += 1;
+    } else {
+      positional.push(argv[i]);
+    }
+  }
+  const [phase, ...rest] = positional;
   const note = rest.join(' ').trim();
   const phases = ['contract', 'plan', 'tdd', 'verify', 'review', 'note'];
   if (!phase || !phases.includes(phase.toLowerCase())) {
@@ -822,7 +894,7 @@ function ledger(argv) {
     writeFileSync(file, '# Keel ledger\n\nAppend-only record of which gates each change actually passed.\n\n');
   }
   const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-  appendFileSync(file, `- ${stamp}  **${phase.toUpperCase()}**  ${note}\n`);
+  appendFileSync(file, `${formatLedgerEntry({ stamp, phase, fields: flags, note })}\n`);
   process.stdout.write(`recorded in ${relative(ROOT, file)}\n`);
 }
 
@@ -961,6 +1033,8 @@ if (invokedAsCommand) switch (command) {
   keel mutate <file> --find <s> --replace <s> -- <cmd>
                               apply one transient mutation, run <cmd>, restore and verify
   keel ledger <phase> <note>  append a dated entry to .keel/ledger.md
+                              [--domain <name>] [--nodes <n>] record structured fields
+  keel ledger [--json]        read the ledger back
   keel doctor                 check the install is intact
 
 Judgment belongs to the agent. This tool only counts, locates, and records.

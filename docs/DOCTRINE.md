@@ -22,7 +22,7 @@ Phases move forward on the operator's word. The operator may collapse them
 (`/keel:ship`), but the gates still fire — autonomy removes the asking, never the
 checking.
 
-## The eight invariants
+## The nine invariants
 
 **1. No code before contract.**
 If a change alters observable behaviour and no contract node describes it, the node
@@ -61,7 +61,18 @@ crash, because each one silently invalidates the map everyone is navigating by.
 Work you are consciously not doing is marked `[~]` with a reason. Silently dropping
 a node is the single most common way agent work appears complete while being partial.
 
-**8. Review is adversarial and blind.**
+**8. A measuring instrument is itself measured.**
+Any tool whose output decides whether work passes — a mutation gate, a coverage
+threshold, a custom lint, the harness's own engine — must have been *seen to fail*.
+Not reasoned about: run it against something broken and watch it say so. A gate that
+has only ever printed "pass" is not known to be a gate, and its green is worth
+exactly nothing. This is the runner rule from `bootstrap` generalised: a tool that
+has never observed a real failure is not known to work. Two defects were found by
+inspection in the first such tool Keel shipped, both of which would have passed
+broken work silently — one reported a stale report as a fresh run, the other let a
+real bug through as "0 mutants on changed lines".
+
+**9. Review is adversarial and blind.**
 The reviewer is told to refute, not to admire, and it never saw the code being
 written. An author reviewing their own work re-reads their own intentions into it.
 

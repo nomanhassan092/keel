@@ -85,17 +85,38 @@ confirm the test catches it.**
 
 Change one thing the node depends on — invert a condition, drop half of a compound
 check, widen a comparison to a presence check, remove an early return — run the
-narrow test, and confirm it fails. Then restore the file and confirm green. Do this
-once per group of related nodes, not once per test.
+narrow test, and confirm it fails. Do this once per group of related nodes, not once
+per test.
+
+**Use `keel mutate` rather than editing the file yourself:**
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" mutate <file> \
+  --find "<the exact text to break>" --replace "<what to break it to>" \
+  -- <the narrow test command>
+```
+
+It applies the mutation, runs the command, restores the file from a snapshot taken
+outside the repo, and verifies the restore byte-for-byte. It exits zero when the
+mutant was **killed** and non-zero when it **survived**, so the verdict is a status
+code rather than something you read off the screen and interpret.
+
+This exists because the instruction below it used to be the whole mechanism, and an
+agent that had read it still destroyed uncommitted work twice in one session by
+restoring with `git checkout <file>`. The snapshot is of the **working tree**, so
+uncommitted edits in the mutated file survive.
 
 A mutation that **survives** is the most valuable result available in this phase: it
 means the behaviour is unguarded and your test does not cover the case you thought
 it did. Add the missing test before moving on, then re-run the mutation to see it
 caught.
 
-Restore the implementation with a copy, not by retyping it, and confirm with
-`git diff` that you left nothing behind. A forgotten mutation is a real defect
-shipped by the process meant to prevent them.
+If you mutate by hand anyway, restore from a **copy**, never with `git checkout
+<file>` — that reverts every uncommitted change in the file, not just the mutation.
+Then confirm with a checksum, not with `git diff`: a diff is non-empty whenever the
+file holds legitimate uncommitted work, so it cannot tell you whether the mutation
+is gone. A forgotten mutation is a real defect shipped by the process meant to
+prevent them.
 
 ### GREEN — the smallest change that passes
 
