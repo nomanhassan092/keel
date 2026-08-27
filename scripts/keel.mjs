@@ -196,6 +196,32 @@ export function parseContract(file) {
   return { file: relative(ROOT, file), frontmatter, nodes };
 }
 
+const LINT_MAX_WORDS = 40;
+const LINT_MAX_CODE_SPANS = 3;
+
+/**
+ * Nodes that are not nodes. A gap-marker naming several functions looks like a work
+ * queue entry, but no single test can prove it — so it overstates how ready the queue
+ * is. Heuristics, deliberately: this flags for a human, it does not fail a build.
+ */
+export function lintNode(node, { maxWords = LINT_MAX_WORDS, maxCodeSpans = LINT_MAX_CODE_SPANS } = {}) {
+  const problems = [];
+  // Only identifier-shaped spans count. A node legitimately quotes markers
+  // (`- [x]`) and annotations (`(deferred: reason)`) while describing one
+  // behaviour; a gap-marker lists *names*, which is the thing worth flagging.
+  const codeSpans = (node.text.match(/`[^`]+`/g) ?? [])
+    .map((span) => span.slice(1, -1))
+    .filter((inner) => /^[.@]?[A-Za-z_$][\w$./-]*$/.test(inner)).length;
+  if (codeSpans >= maxCodeSpans) {
+    problems.push(`names ${codeSpans} code spans — a node describes one behaviour, and this reads as a list of functions`);
+  }
+  const words = node.text.split(/\s+/).filter(Boolean).length;
+  if (words > maxWords) {
+    problems.push(`${words} words — prose rather than a sentence a single test could prove`);
+  }
+  return problems;
+}
+
 function contracts(argv) {
   const config = loadConfig();
   const dir = join(ROOT, config?.contracts ?? 'contracts');
@@ -231,6 +257,22 @@ function contracts(argv) {
     for (const node of unexplained) process.stdout.write(`    ${node.file}:${node.line}  ${node.text}\n`);
   }
 
+  const wantLint = argv.includes('--lint');
+  let lintFindings = 0;
+  if (wantLint) {
+    const config2 = loadConfig();
+    const options = config2?.lint ?? {};
+    process.stdout.write('\n  lint — nodes that no single test could prove:\n');
+    for (const node of all) {
+      const problems = lintNode(node, options);
+      if (!problems.length) continue;
+      lintFindings += 1;
+      process.stdout.write(`    ${node.file}:${node.line}  ${node.text.slice(0, 70)}${node.text.length > 70 ? '…' : ''}\n`);
+      for (const problem of problems) process.stdout.write(`      ${problem}\n`);
+    }
+    if (!lintFindings) process.stdout.write('    none — every node reads as one provable behaviour.\n');
+  }
+
   if (wantOpen) {
     const open = all.filter((node) => node.status === 'open' || node.status === 'broken');
     process.stdout.write(`\n  work queue (${open.length}):\n`);
@@ -239,7 +281,7 @@ function contracts(argv) {
     }
   }
 
-  process.exitCode = unexplained.length ? 1 : 0;
+  process.exitCode = unexplained.length || (wantLint && lintFindings) ? 1 : 0;
 }
 
 export function tally(nodes) {
@@ -786,9 +828,36 @@ function ledger(argv) {
 
 // ---------------------------------------------------------------- doctor
 
+/**
+ * The in-repo scripts a command actually runs. `pnpm test` names none; `node
+ * scripts/gate.mjs --base main` names one. Guessing a filename from a package
+ * script would be worse than saying nothing.
+ */
+export function scriptsNamedIn(command) {
+  return (command.match(/[\w./-]+\.(mjs|cjs|js|ts)\b/g) ?? [])
+    .filter((token) => !token.startsWith('-'));
+}
+
+/**
+ * Invariant 5, made mechanical: a gate's own tooling is itself gated. Returns the
+ * scripts a config runs that nothing appears to test.
+ */
+export function untestedTooling(commands, { exists, isTested }) {
+  const found = [];
+  for (const [name, command] of Object.entries(commands ?? {})) {
+    for (const script of scriptsNamedIn(String(command))) {
+      if (!exists(script)) continue;
+      if (isTested(script)) continue;
+      found.push({ command: name, script });
+    }
+  }
+  return found;
+}
+
 function doctor() {
   const problems = [];
   const notes = [];
+  const warnings = [];
 
   const config = loadConfig();
   if (!config) problems.push('no .keel/config.json — this project has not been installed yet');
@@ -816,6 +885,28 @@ function doctor() {
     if (!modelReport.imported) problems.push('mental model is not imported by CLAUDE.md or AGENTS.md — nothing pulls it into context');
   }
 
+  // Invariant 5: the thing that decides whether everything else is tested does not
+  // get to be untested itself. A warning, never a FAIL — this is debt to schedule,
+  // not a broken install.
+  if (config?.commands) {
+    const testedNames = new Set();
+    walk(ROOT, (file) => {
+      if (!TEST_FILE.test(file)) return;
+      testedNames.add((file.split('/').pop() ?? '').replace(TEST_FILE, ''));
+    });
+    const untestedScripts = untestedTooling(config.commands, {
+      exists: (script) => existsSync(join(ROOT, script)),
+      isTested: (script) => testedNames.has((script.split('/').pop() ?? '').replace(SOURCE_EXT, '')),
+    });
+    for (const item of untestedScripts) {
+      warnings.push(`command.${item.command} runs ${item.script}, which nothing tests — a gate that decides whether other code is tested should not be untested itself`);
+    }
+  }
+
+  if (config && !config.review?.model) {
+    warnings.push('review.model is not set — /keel:review falls back to a self-pass, and an author reviewing their own work reads their intentions back into it');
+  }
+
   const openQuestions = collectUnknowns();
   const maxAge = config?.unknowns?.maxAgeDays ?? UNKNOWN_DEFAULT_MAX_AGE;
   const staleQuestions = openQuestions.filter((u) => (u.ageDays ?? 0) > maxAge);
@@ -833,6 +924,7 @@ function doctor() {
 
   process.stdout.write(`keel doctor — ${ROOT}\n\n`);
   for (const note of notes) process.stdout.write(`  ok    ${note}\n`);
+  for (const warning of warnings) process.stdout.write(`  warn  ${warning}\n`);
   for (const problem of problems) process.stdout.write(`  FAIL  ${problem}\n`);
   process.stdout.write(problems.length ? `\n${problems.length} problem(s).\n` : '\nhealthy.\n');
   process.exitCode = problems.length ? 1 : 0;
@@ -861,6 +953,7 @@ if (invokedAsCommand) switch (command) {
 
   keel probe                  detect stack, package manager, surfaces, candidate commands
   keel contracts [--open]     inventory contract nodes by status (--json for machine output)
+  keel contracts --lint       flag nodes too coarse for one test to prove
   keel untested [--json]      source files with no test file anywhere, by surface
   keel model                  check MENTAL_MODEL.md is present, complete, and short
   keel unknowns [--json]      every recorded UNKNOWN, with how long it has gone unanswered

@@ -107,21 +107,26 @@ happen, it belongs in the engine.
 
 ## Doctor: the harness holds itself to its own rules
 
-- [ ] a script named in `config.commands` that exists in the repo and has no test file covering it is reported by name — invariant 5, made mechanical rather than remembered
-- [ ] that report is a **warning, not a FAIL**: it does not change doctor's exit code, because an untested gate is a debt to schedule rather than a broken install
-- [ ] a command naming no in-repo script (`pnpm test`, `nx affected -t test`) reports nothing, rather than guessing at a filename
-- [ ] an unset `review.model` is reported with its consequence — review falls back to a self-pass, and an author reviewing their own work reads their intentions back into it
+- [x] a script named in `config.commands` that exists in the repo and has no test file covering it is reported by name — invariant 5, made mechanical rather than remembered
+- [x] that report is a **warning, not a FAIL**: it does not change doctor's exit code, because an untested gate is a debt to schedule rather than a broken install
+- [x] a command naming no in-repo script (`pnpm test`, `nx affected -t test`) reports nothing, rather than guessing at a filename
+- [x] an unset `review.model` is reported with its consequence — review falls back to a self-pass, and an author reviewing their own work reads their intentions back into it
 
 ## Linting the contract itself
+
+Closed 2026-08-27. RED witnessed with `keel mutate`: dropping the identifier filter,
+disabling the code-span check, disabling the word check, and removing the flag filter
+from `scriptsNamedIn` were each killed. The flag filter's mutant **survived** first
+time — no test covered a flag shaped like a path — and a test was added for it.
 
 `contracts --lint` catches nodes that are not nodes: the gap-markers that look like
 work queue entries but that no single test could ever prove.
 
-- [ ] a node carrying three or more inline-code spans is flagged as naming several functions rather than describing one behaviour
-- [ ] a node longer than the configured word limit is flagged as prose rather than behaviour
-- [ ] findings print with `file:line` so they are clickable, and quote the node
-- [ ] lint findings affect the exit code **only when `--lint` is passed**; without the flag the command's exit code is exactly as it was
-- [ ] a contract whose nodes are all well-formed prints that it found nothing, rather than printing nothing at all
+- [x] a node carrying three or more inline-code spans is flagged as naming several functions rather than describing one behaviour
+- [x] a node longer than the configured word limit is flagged as prose rather than behaviour
+- [x] findings print with `file:line` so they are clickable, and quote the node
+- [x] lint findings affect the exit code **only when `--lint` is passed**; without the flag the command's exit code is exactly as it was
+- [x] a contract whose nodes are all well-formed prints that it found nothing, rather than printing nothing at all
 
 ## Ledger entries that can be read back
 
