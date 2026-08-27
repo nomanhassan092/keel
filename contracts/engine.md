@@ -1,0 +1,149 @@
+---
+domain: engine
+surface: scripts
+tests: scripts/**/*.test.mjs
+---
+
+# Engine
+
+`scripts/keel.mjs` — the single-file, dependency-free engine behind every command
+the skills run. Backfilled 2026-08-27 from reading the code: the repo had **zero
+tests**, so nothing here starts `[x]`. Every node describes behaviour that already
+exists; closing one means a test that has been seen to fail for the right reason
+(mutation-witnessed, since these pass on their first run).
+
+Ranked by what breaks if it is wrong: the contract parser and the exit codes come
+first — every consuming repo's work queue rests on the former, and skills and CI
+branch on the latter (mental model, invariant 3).
+
+## Parsing a contract file
+
+Closed 2026-08-27 by `scripts/keel.test.mjs`. RED witnessed by five mutations —
+one (widening the marker regex) survived and turned out to be an equivalent
+mutant: the regex and the `STATUS[marker]` lookup are redundant defences, and the
+test was proven able to fail by breaking both at once.
+
+`parseContract` has no schema behind it: whatever it accepts *is* the contract
+format, in every consuming repo at once.
+
+- [x] a `- [x]` line is a held node, `- [ ]` open, `- [~]` deferred, `- [!]` broken — and both `-` and `*` bullets are accepted
+- [x] a line whose bracket carries any other character is not a node at all, rather than a node with a guessed status
+- [x] a node's group is the nearest preceding `##`-or-deeper heading; a document-title `#` heading is never a group
+- [x] two-space indentation nests: a node indented one level reports depth 1, and tabs count as two spaces
+- [x] a `(deferred: reason)` or `(defer: reason)` annotation is captured as the node's reason, case-insensitively; `(broken: reason)` and `(regression: reason)` likewise
+- [x] a deferred or broken node without such an annotation has a null reason — the fact `contracts --open` exists to catch
+- [x] frontmatter between `---` fences yields key/value pairs; a file with no frontmatter yields none and still parses
+- [x] node line numbers are 1-based and point at the node's own line, so `file:line` output is clickable
+
+## The contracts command
+
+- [ ] totals count each status across every non-README markdown file under the configured contracts directory
+- [ ] the exit code is non-zero exactly when some deferred or broken node lacks a reason — an unexplained deferral is the one thing this command refuses to pass
+- [ ] `--open` lists open **and broken** nodes as the work queue; deferred nodes are consciously parked and never appear in it
+- [ ] a missing contracts directory fails with advice to run the install skill, not a stack trace
+- [ ] `--json` emits the parsed files and totals for machine consumers
+
+## Unknowns
+
+- [ ] a `> UNKNOWN:` blockquote is one question through the end of its blockquote — a multi-line question is never split into several
+- [ ] two UNKNOWN blocks in one blockquote are two questions
+- [ ] a question is attributed to the nearest preceding heading, so it can be asked when a change touches that domain
+- [ ] age comes from `git blame`, and an uncommitted question reports its age as unknown rather than zero — zero would start the staleness clock before the question exists in history
+- [ ] the exit code is non-zero exactly when some question has gone unanswered longer than the configured age; fresh questions alone exit zero
+- [ ] the scanned paths come from `unknowns.paths` in config, so a repo can exclude documentation that *demonstrates* the marker (this repo must: the doctrine's own example was reported as a real question until the install scoped the paths)
+
+## Mutation scores
+
+Scores are read off Stryker's JSON report on disk, never recalled from console
+output — the whole point of the command.
+
+- [ ] the full-suite score counts killed and timeout over killed+timeout+survived+noCoverage; ignored mutants are outside the denominator
+- [ ] the covered-only score drops noCoverage from the denominator too
+- [ ] a report with no mutants yields a null score rather than a crash or a 100
+- [ ] the ceiling is reported — the best score reachable while noCoverage mutants remain
+- [ ] the exit code is non-zero exactly when a surface falls below its recorded baseline by more than the tolerance — a ratchet, not a gate: scores below the target but at-or-above baseline pass
+- [ ] a configured report file that does not exist is reported as "has Stryker been run?" per surface, and does not fail the ratchet
+- [ ] no configured reports at all is a hard failure with advice, not an empty pass
+
+## Mental model checks
+
+- [ ] all seven required sections are matched case-insensitively by heading substring
+- [ ] the line count over the soft limit is a FAIL, at it is not
+- [ ] an `@MENTAL_MODEL.md` import is detected in CLAUDE.md or AGENTS.md; its absence is a FAIL, because a model nothing pulls into context steers nothing
+- [ ] a missing model file exits non-zero with advice to run install
+- [ ] the exit code is non-zero exactly when any problem was printed
+
+## Ledger
+
+- [ ] an entry needs a known phase (contract, plan, tdd, verify, review, note) and a non-empty note; an unknown phase, or a phase with no note, fails with the accepted list — *reworded 2026-08-27: this said "anything else fails", which bare `keel ledger` listing entries contradicts*
+- [ ] the ledger file and `.keel/` directory are created on first write, seeded with the append-only header
+- [ ] entries append — an existing ledger is never truncated or reordered
+
+## Doctor
+
+- [ ] a missing config, contracts directory, `test`/`lint` command, surface path, or mental model each surface as their own FAIL line
+- [ ] stale unknowns fail doctor with a pointer at `keel unknowns`
+- [ ] exit code is non-zero exactly when any FAIL was printed — CI's single wire to "is the install intact"
+
+## Witnessing RED without losing work
+
+`keel mutate <file> --find <literal> --replace <literal> -- <command>` applies one
+transient mutation, runs a command against it, and restores the file. It exists
+because the tdd skill's prose instruction to restore from a copy was read and still
+violated twice in one session (mental model §2, §6): when something must *always*
+happen, it belongs in the engine.
+
+- [x] a `--find` string occurring exactly once is applied, the command run against the mutated file, and the file restored byte-for-byte before any verdict is printed
+- [x] a `--find` string occurring more than once is refused **before anything is written**, naming the count — an ambiguous mutation silently tests something other than what was meant
+- [x] a `--find` string that does not occur at all is refused the same way
+- [x] the file is restored when the command fails, and when the command crashes
+- [x] restoration is verified against the snapshot; a file that does not match afterwards is a hard error naming the snapshot path, never a silent partial restore
+- [x] the snapshot is taken from the **working tree**, so uncommitted edits in the mutated file survive — the failure `git checkout <file>` caused twice on 2026-08-26
+- [x] the snapshot is written outside the repository, so a `git clean` between mutation and restore cannot defeat it
+- [x] the exit code carries the verdict: zero when the command failed (the mutant was killed — a test caught it), non-zero when the command passed (the mutant survived — behaviour nothing pins)
+- [x] the verdict is printed in those words, so a passing command is never mistaken for a passing gate
+- [x] a missing file, or a command that cannot be run, fails before the file is touched
+- [x] no mutation is left behind by any path through the command — the property the whole command exists to guarantee
+
+## Doctor: the harness holds itself to its own rules
+
+- [x] a script named in `config.commands` that exists in the repo and has no test file covering it is reported by name — invariant 5, made mechanical rather than remembered
+- [x] that report is a **warning, not a FAIL**: it does not change doctor's exit code, because an untested gate is a debt to schedule rather than a broken install
+- [x] a command naming no in-repo script (`pnpm test`, `nx affected -t test`) reports nothing, rather than guessing at a filename
+- [x] an unset `review.model` is reported with its consequence — review falls back to a self-pass, and an author reviewing their own work reads their intentions back into it
+
+## Linting the contract itself
+
+Closed 2026-08-27. RED witnessed with `keel mutate`: dropping the identifier filter,
+disabling the code-span check, disabling the word check, and removing the flag filter
+from `scriptsNamedIn` were each killed. The flag filter's mutant **survived** first
+time — no test covered a flag shaped like a path — and a test was added for it.
+
+`contracts --lint` catches nodes that are not nodes: the gap-markers that look like
+work queue entries but that no single test could ever prove.
+
+- [x] a node carrying three or more inline-code spans is flagged as naming several functions rather than describing one behaviour
+- [x] a node longer than the configured word limit is flagged as prose rather than behaviour
+- [x] findings print with `file:line` so they are clickable, and quote the node
+- [x] lint findings affect the exit code **only when `--lint` is passed**; without the flag the command's exit code is exactly as it was
+- [x] a contract whose nodes are all well-formed prints that it found nothing, rather than printing nothing at all
+
+## Ledger entries that can be read back
+
+Closed 2026-08-27. RED witnessed with `keel mutate`: dropping the field-shape guard
+(so a note opening with a parenthesis is eaten as fields), rendering empty fields,
+and breaking the phase round-trip were each killed. Writing the tests caught a real
+inconsistency first — the field prefix used one space where the rest of the line
+uses two.
+
+- [x] `--domain` and `--nodes` are recorded as structured fields and render as a bracketed prefix before the note
+- [x] an entry written without those flags renders exactly as it does today — every existing ledger in every consuming repo stays valid (mental model §1: formats stay backward-compatible across 0.x)
+- [x] entries written before this change parse: an unstructured note yields the same stamp, phase and note, with no fields
+- [x] `keel ledger --json` emits every entry parsed into stamp, phase, fields and note
+- [x] `keel ledger` with no arguments lists recent entries instead of failing
+
+## Not yet contracted
+
+- [ ] `probe` — stack detection, surface discovery, runner detection; report-only today, and its output shapes the install skill's proposals
+- [ ] `untested` — the `kindOf` suffix heuristics, the INERT exclusions, the basename matching that links a test to its subject (a known sharp edge: same-named files in different directories collide), and the path-segment exclusions
+- [ ] `findRoot` — walks up to the nearest `.keel/config.json` or `.git`, so the engine works from any subdirectory

@@ -16,9 +16,11 @@
 //
 // No dependencies. Node >= 18.
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
 
 // Every command here is long enough that someone will pipe it to `head`. When they
 // do, stdout closes mid-write and Node raises an unhandled EPIPE — which looks like a
@@ -140,7 +142,7 @@ function probe() {
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }
 
-function detectRunner(pkg) {
+export function detectRunner(pkg) {
   const deps = { ...(pkg.dependencies ?? {}), ...(pkg.devDependencies ?? {}) };
   for (const candidate of ['vitest', 'jest', 'mocha', 'ava', '@playwright/test', 'node:test']) {
     if (deps[candidate]) return candidate;
@@ -150,7 +152,7 @@ function detectRunner(pkg) {
 
 // ---------------------------------------------------------------- contracts
 
-function parseContract(file) {
+export function parseContract(file) {
   const text = readFileSync(file, 'utf8');
   const nodes = [];
   let frontmatter = {};
@@ -194,6 +196,32 @@ function parseContract(file) {
   return { file: relative(ROOT, file), frontmatter, nodes };
 }
 
+const LINT_MAX_WORDS = 40;
+const LINT_MAX_CODE_SPANS = 3;
+
+/**
+ * Nodes that are not nodes. A gap-marker naming several functions looks like a work
+ * queue entry, but no single test can prove it — so it overstates how ready the queue
+ * is. Heuristics, deliberately: this flags for a human, it does not fail a build.
+ */
+export function lintNode(node, { maxWords = LINT_MAX_WORDS, maxCodeSpans = LINT_MAX_CODE_SPANS } = {}) {
+  const problems = [];
+  // Only identifier-shaped spans count. A node legitimately quotes markers
+  // (`- [x]`) and annotations (`(deferred: reason)`) while describing one
+  // behaviour; a gap-marker lists *names*, which is the thing worth flagging.
+  const codeSpans = (node.text.match(/`[^`]+`/g) ?? [])
+    .map((span) => span.slice(1, -1))
+    .filter((inner) => /^[.@]?[A-Za-z_$][\w$./-]*$/.test(inner)).length;
+  if (codeSpans >= maxCodeSpans) {
+    problems.push(`names ${codeSpans} code spans — a node describes one behaviour, and this reads as a list of functions`);
+  }
+  const words = node.text.split(/\s+/).filter(Boolean).length;
+  if (words > maxWords) {
+    problems.push(`${words} words — prose rather than a sentence a single test could prove`);
+  }
+  return problems;
+}
+
 function contracts(argv) {
   const config = loadConfig();
   const dir = join(ROOT, config?.contracts ?? 'contracts');
@@ -229,6 +257,22 @@ function contracts(argv) {
     for (const node of unexplained) process.stdout.write(`    ${node.file}:${node.line}  ${node.text}\n`);
   }
 
+  const wantLint = argv.includes('--lint');
+  let lintFindings = 0;
+  if (wantLint) {
+    const config2 = loadConfig();
+    const options = config2?.lint ?? {};
+    process.stdout.write('\n  lint — nodes that no single test could prove:\n');
+    for (const node of all) {
+      const problems = lintNode(node, options);
+      if (!problems.length) continue;
+      lintFindings += 1;
+      process.stdout.write(`    ${node.file}:${node.line}  ${node.text.slice(0, 70)}${node.text.length > 70 ? '…' : ''}\n`);
+      for (const problem of problems) process.stdout.write(`      ${problem}\n`);
+    }
+    if (!lintFindings) process.stdout.write('    none — every node reads as one provable behaviour.\n');
+  }
+
   if (wantOpen) {
     const open = all.filter((node) => node.status === 'open' || node.status === 'broken');
     process.stdout.write(`\n  work queue (${open.length}):\n`);
@@ -237,10 +281,10 @@ function contracts(argv) {
     }
   }
 
-  process.exitCode = unexplained.length ? 1 : 0;
+  process.exitCode = unexplained.length || (wantLint && lintFindings) ? 1 : 0;
 }
 
-function tally(nodes) {
+export function tally(nodes) {
   return {
     held: nodes.filter((n) => n.status === 'held').length,
     open: nodes.filter((n) => n.status === 'open').length,
@@ -255,7 +299,7 @@ const SOURCE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 const TEST_FILE = /\.(spec|test)\.[cm]?[jt]sx?$/;
 
 /** Filename suffix conventions, which say more about risk than line count does. */
-function kindOf(path) {
+export function kindOf(path) {
   const name = path.split('/').pop() ?? path;
   for (const [suffix, kind] of [
     ['.guard.', 'guard'], ['.controller.', 'controller'], ['.service.', 'service'],
@@ -369,7 +413,7 @@ function modelPath() {
 }
 
 /** Structural check only. Whether the content is *true* is the agent's problem. */
-function inspectModel() {
+export function inspectModel() {
   const file = modelPath();
   if (!existsSync(file)) return { missing: true, file: relative(ROOT, file) };
 
@@ -454,7 +498,7 @@ const UNKNOWN_DEFAULT_MAX_AGE = 30;
  * An unknown is a blockquote that opens with `> UNKNOWN:` and runs until the
  * blockquote ends, so a multi-line question stays one item.
  */
-function collectUnknowns() {
+export function collectUnknowns() {
   const config = loadConfig();
   const roots = config?.unknowns?.paths ?? UNKNOWN_DEFAULT_PATHS;
 
@@ -492,7 +536,7 @@ function collectUnknowns() {
 }
 
 /** Nearest preceding heading — the domain the question belongs to. */
-function sectionAt(lines, index) {
+export function sectionAt(lines, index) {
   for (let cursor = index; cursor >= 0; cursor -= 1) {
     const heading = /^#{1,4}\s+(.*)$/.exec(lines[cursor]);
     if (heading) return heading[1].trim();
@@ -560,7 +604,7 @@ function unknowns(argv) {
  * Reads Stryker's JSON report rather than its console output, so a score is a
  * fact read off disk instead of a number an agent recalls.
  */
-function readMutationReport(file) {
+export function readMutationReport(file) {
   const data = JSON.parse(readFileSync(file, 'utf8'));
   const tally = { killed: 0, timeout: 0, survived: 0, noCoverage: 0, ignored: 0, error: 0 };
   const weakest = [];
@@ -661,10 +705,181 @@ function mutation(argv) {
   process.exitCode = regressed.length ? 1 : 0;
 }
 
+// ---------------------------------------------------------------- mutate
+
+/**
+ * Whether a mutation is unambiguous, and what it produces. Pure: the decision to
+ * refuse happens before anything touches disk, because an ambiguous mutation
+ * silently tests something other than what was meant.
+ */
+export function planMutation({ text, find, replace }) {
+  if (!find) return { ok: false, reason: 'empty-find', count: 0 };
+  const count = text.split(find).length - 1;
+  if (count === 0) return { ok: false, reason: 'not-found', count };
+  if (count > 1) return { ok: false, reason: 'ambiguous', count };
+  return { ok: true, count, mutated: text.replace(find, replace) };
+}
+
+/**
+ * A mutant is killed when the command FAILED against it — a test noticed. A command
+ * that passes means nothing pinned the behaviour, which is the finding.
+ */
+export function verdictFor(commandStatus) {
+  const killed = commandStatus !== 0;
+  return {
+    killed,
+    label: killed ? 'killed' : 'survived',
+    exitCode: killed ? 0 : 1,
+  };
+}
+
+function mutate(argv) {
+  const separator = argv.indexOf('--');
+  const flags = separator === -1 ? argv : argv.slice(0, separator);
+  const command = separator === -1 ? [] : argv.slice(separator + 1);
+
+  const valueOf = (name) => {
+    const at = flags.indexOf(name);
+    return at === -1 ? undefined : flags[at + 1];
+  };
+  const target = flags.find((token) => !token.startsWith('--') &&
+    flags[flags.indexOf(token) - 1] !== '--find' &&
+    flags[flags.indexOf(token) - 1] !== '--replace');
+  const find = valueOf('--find');
+  const replace = valueOf('--replace') ?? '';
+
+  if (!target) fail('mutate needs a file: keel mutate <file> --find <literal> --replace <literal> -- <command>');
+  if (find === undefined) fail('mutate needs --find <literal>');
+  if (!command.length) fail('mutate needs a command after `--` to run against the mutation');
+
+  const file = join(ROOT, target);
+  if (!existsSync(file)) fail(`no such file: ${target}`);
+
+  const original = readFileSync(file, 'utf8');
+  const plan = planMutation({ text: original, find, replace });
+  if (!plan.ok) {
+    const explain = {
+      'empty-find': '--find cannot be empty',
+      'not-found': `--find string does not occur in ${target} — nothing to mutate`,
+      'ambiguous': `--find string occurs ${plan.count} times in ${target}; it must occur exactly once, or the mutation tests something other than what you meant`,
+    };
+    fail(`${explain[plan.reason]}\n       Nothing was written.`);
+  }
+
+  // Outside the repository on purpose: a `git clean` between mutation and restore
+  // must not be able to defeat the snapshot.
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'keel-mutate-'));
+  const snapshot = join(snapshotDir, target.split('/').pop());
+  writeFileSync(snapshot, original);
+
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    writeFileSync(file, readFileSync(snapshot, 'utf8'));
+    if (readFileSync(file, 'utf8') !== original) {
+      process.stderr.write(`keel: RESTORE FAILED for ${target}. The original is at ${snapshot} — recover it by hand before doing anything else.\n`);
+      process.exit(2);
+    }
+    restored = true;
+    rmSync(snapshotDir, { recursive: true, force: true });
+  };
+  // Even an interrupted run puts the file back.
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { restore(); process.exit(130); });
+
+  let status;
+  try {
+    writeFileSync(file, plan.mutated);
+    process.stdout.write(`keel mutate — ${target}\n  ${JSON.stringify(find)} -> ${JSON.stringify(replace)}\n  running: ${command.join(' ')}\n\n`);
+    status = spawnSync(command[0], command.slice(1), { cwd: ROOT, stdio: 'inherit' }).status ?? 1;
+  } finally {
+    restore();
+  }
+
+  const verdict = verdictFor(status);
+  process.stdout.write(
+    verdict.killed
+      ? `\nMUTANT KILLED — the command failed against the mutation, so a test caught it.\n  ${target} restored, verified byte-identical.\n`
+      : `\nMUTANT SURVIVED — the command passed against the mutation. Nothing pins this behaviour: it is a missing test, or an equivalent mutant deserving a reasoned disable.\n  ${target} restored, verified byte-identical.\n`,
+  );
+  process.exitCode = verdict.exitCode;
+}
+
 // ---------------------------------------------------------------- ledger
 
+/**
+ * One ledger line. Fields render as a bracketed prefix so a line stays readable as
+ * prose; a bare entry renders exactly as it always has, because every consuming
+ * repo already holds ledgers written without them.
+ */
+export function formatLedgerEntry({ stamp, phase, fields = {}, note }) {
+  const pairs = Object.entries(fields).filter(([, value]) => value !== undefined && value !== '');
+  // Two spaces, matching the separator the rest of the line uses.
+  const prefix = pairs.length ? `(${pairs.map(([k, v]) => `${k}: ${v}`).join('; ')})  ` : '';
+  return `- ${stamp}  **${phase.toUpperCase()}**  ${prefix}${note}`;
+}
+
+/**
+ * Reads a line back. Entries written before fields existed parse the same way, with
+ * no fields — formats stay backward-compatible across 0.x in both directions.
+ */
+export function parseLedgerEntry(line) {
+  const match = /^-\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})\s+\*\*([A-Z]+)\*\*\s+(.*)$/.exec(line);
+  if (!match) return null;
+  const [, stamp, phase, remainder] = match;
+  const fields = {};
+  let note = remainder;
+  const fieldMatch = /^\(([^)]*)\)\s+([\s\S]*)$/.exec(remainder);
+  if (fieldMatch && /^[a-z][\w-]*:/.test(fieldMatch[1].trim())) {
+    for (const pair of fieldMatch[1].split(';')) {
+      const [key, ...rest] = pair.split(':');
+      if (rest.length) fields[key.trim()] = rest.join(':').trim();
+    }
+    note = fieldMatch[2];
+  }
+  return { stamp, phase: phase.toLowerCase(), fields, note };
+}
+
+function ledgerEntries() {
+  const file = join(ROOT, '.keel', 'ledger.md');
+  if (!existsSync(file)) return [];
+  return readFileSync(file, 'utf8')
+    .split('\n')
+    .map(parseLedgerEntry)
+    .filter(Boolean);
+}
+
 function ledger(argv) {
-  const [phase, ...rest] = argv;
+  // No arguments at all reads the ledger back, rather than failing at someone who
+  // typed `keel ledger` to see what is in it.
+  if (!argv.length || argv[0] === '--json') {
+    const entries = ledgerEntries();
+    if (argv[0] === '--json') {
+      process.stdout.write(`${JSON.stringify({ entries }, null, 2)}\n`);
+      return;
+    }
+    if (!entries.length) {
+      process.stdout.write('no ledger entries yet.\n');
+      return;
+    }
+    process.stdout.write(`${entries.length} ledger entries — most recent last\n\n`);
+    for (const entry of entries.slice(-10)) {
+      const fields = Object.entries(entry.fields).map(([k, v]) => `${k}=${v}`).join(' ');
+      process.stdout.write(`  ${entry.stamp}  ${entry.phase.toUpperCase().padEnd(8)} ${fields ? `${fields}  ` : ''}${entry.note.slice(0, 90)}${entry.note.length > 90 ? '…' : ''}\n`);
+    }
+    return;
+  }
+
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--domain' || argv[i] === '--nodes') {
+      flags[argv[i].slice(2)] = argv[i + 1];
+      i += 1;
+    } else {
+      positional.push(argv[i]);
+    }
+  }
+  const [phase, ...rest] = positional;
   const note = rest.join(' ').trim();
   const phases = ['contract', 'plan', 'tdd', 'verify', 'review', 'note'];
   if (!phase || !phases.includes(phase.toLowerCase())) {
@@ -679,15 +894,42 @@ function ledger(argv) {
     writeFileSync(file, '# Keel ledger\n\nAppend-only record of which gates each change actually passed.\n\n');
   }
   const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-  appendFileSync(file, `- ${stamp}  **${phase.toUpperCase()}**  ${note}\n`);
+  appendFileSync(file, `${formatLedgerEntry({ stamp, phase, fields: flags, note })}\n`);
   process.stdout.write(`recorded in ${relative(ROOT, file)}\n`);
 }
 
 // ---------------------------------------------------------------- doctor
 
+/**
+ * The in-repo scripts a command actually runs. `pnpm test` names none; `node
+ * scripts/gate.mjs --base main` names one. Guessing a filename from a package
+ * script would be worse than saying nothing.
+ */
+export function scriptsNamedIn(command) {
+  return (command.match(/[\w./-]+\.(mjs|cjs|js|ts)\b/g) ?? [])
+    .filter((token) => !token.startsWith('-'));
+}
+
+/**
+ * Invariant 5, made mechanical: a gate's own tooling is itself gated. Returns the
+ * scripts a config runs that nothing appears to test.
+ */
+export function untestedTooling(commands, { exists, isTested }) {
+  const found = [];
+  for (const [name, command] of Object.entries(commands ?? {})) {
+    for (const script of scriptsNamedIn(String(command))) {
+      if (!exists(script)) continue;
+      if (isTested(script)) continue;
+      found.push({ command: name, script });
+    }
+  }
+  return found;
+}
+
 function doctor() {
   const problems = [];
   const notes = [];
+  const warnings = [];
 
   const config = loadConfig();
   if (!config) problems.push('no .keel/config.json — this project has not been installed yet');
@@ -715,6 +957,28 @@ function doctor() {
     if (!modelReport.imported) problems.push('mental model is not imported by CLAUDE.md or AGENTS.md — nothing pulls it into context');
   }
 
+  // Invariant 5: the thing that decides whether everything else is tested does not
+  // get to be untested itself. A warning, never a FAIL — this is debt to schedule,
+  // not a broken install.
+  if (config?.commands) {
+    const testedNames = new Set();
+    walk(ROOT, (file) => {
+      if (!TEST_FILE.test(file)) return;
+      testedNames.add((file.split('/').pop() ?? '').replace(TEST_FILE, ''));
+    });
+    const untestedScripts = untestedTooling(config.commands, {
+      exists: (script) => existsSync(join(ROOT, script)),
+      isTested: (script) => testedNames.has((script.split('/').pop() ?? '').replace(SOURCE_EXT, '')),
+    });
+    for (const item of untestedScripts) {
+      warnings.push(`command.${item.command} runs ${item.script}, which nothing tests — a gate that decides whether other code is tested should not be untested itself`);
+    }
+  }
+
+  if (config && !config.review?.model) {
+    warnings.push('review.model is not set — /keel:review falls back to a self-pass, and an author reviewing their own work reads their intentions back into it');
+  }
+
   const openQuestions = collectUnknowns();
   const maxAge = config?.unknowns?.maxAgeDays ?? UNKNOWN_DEFAULT_MAX_AGE;
   const staleQuestions = openQuestions.filter((u) => (u.ageDays ?? 0) > maxAge);
@@ -732,6 +996,7 @@ function doctor() {
 
   process.stdout.write(`keel doctor — ${ROOT}\n\n`);
   for (const note of notes) process.stdout.write(`  ok    ${note}\n`);
+  for (const warning of warnings) process.stdout.write(`  warn  ${warning}\n`);
   for (const problem of problems) process.stdout.write(`  FAIL  ${problem}\n`);
   process.stdout.write(problems.length ? `\n${problems.length} problem(s).\n` : '\nhealthy.\n');
   process.exitCode = problems.length ? 1 : 0;
@@ -739,14 +1004,20 @@ function doctor() {
 
 // ---------------------------------------------------------------- dispatch
 
+// Only dispatch when invoked as a command. Importing this module — which the
+// engine's own tests do — must not execute anything.
+const invokedAsCommand =
+  process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
 const [command, ...argv] = process.argv.slice(2);
-switch (command) {
+if (invokedAsCommand) switch (command) {
   case 'probe': probe(); break;
   case 'contracts': contracts(argv); break;
   case 'untested': untested(argv); break;
   case 'model': model(); break;
   case 'unknowns': unknowns(argv); break;
   case 'mutation': mutation(argv); break;
+  case 'mutate': mutate(argv); break;
   case 'ledger': ledger(argv); break;
   case 'doctor': doctor(); break;
   default:
@@ -754,11 +1025,16 @@ switch (command) {
 
   keel probe                  detect stack, package manager, surfaces, candidate commands
   keel contracts [--open]     inventory contract nodes by status (--json for machine output)
+  keel contracts --lint       flag nodes too coarse for one test to prove
   keel untested [--json]      source files with no test file anywhere, by surface
   keel model                  check MENTAL_MODEL.md is present, complete, and short
   keel unknowns [--json]      every recorded UNKNOWN, with how long it has gone unanswered
   keel mutation [--json]      mutation score per surface, against the configured threshold
+  keel mutate <file> --find <s> --replace <s> -- <cmd>
+                              apply one transient mutation, run <cmd>, restore and verify
   keel ledger <phase> <note>  append a dated entry to .keel/ledger.md
+                              [--domain <name>] [--nodes <n>] record structured fields
+  keel ledger [--json]        read the ledger back
   keel doctor                 check the install is intact
 
 Judgment belongs to the agent. This tool only counts, locates, and records.

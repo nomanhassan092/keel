@@ -93,7 +93,7 @@ Judgment stays with the agent. Counting, locating, and recording do not.
 
 ## Reading
 
-- [`docs/DOCTRINE.md`](docs/DOCTRINE.md) — the five phases, the eight invariants, the
+- [`docs/DOCTRINE.md`](docs/DOCTRINE.md) — the five phases, the nine invariants, the
   five axes of drift. Every skill points here.
 - [`docs/MENTAL-MODEL.md`](docs/MENTAL-MODEL.md) — the seven sections, the boundary
   rule that keeps the file from becoming a second README, and why each section earns
