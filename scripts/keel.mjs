@@ -16,10 +16,11 @@
 //
 // No dependencies. Node >= 18.
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
 
 // Every command here is long enough that someone will pipe it to `head`. When they
 // do, stdout closes mid-write and Node raises an unhandled EPIPE — which looks like a
@@ -662,6 +663,105 @@ function mutation(argv) {
   process.exitCode = regressed.length ? 1 : 0;
 }
 
+// ---------------------------------------------------------------- mutate
+
+/**
+ * Whether a mutation is unambiguous, and what it produces. Pure: the decision to
+ * refuse happens before anything touches disk, because an ambiguous mutation
+ * silently tests something other than what was meant.
+ */
+export function planMutation({ text, find, replace }) {
+  if (!find) return { ok: false, reason: 'empty-find', count: 0 };
+  const count = text.split(find).length - 1;
+  if (count === 0) return { ok: false, reason: 'not-found', count };
+  if (count > 1) return { ok: false, reason: 'ambiguous', count };
+  return { ok: true, count, mutated: text.replace(find, replace) };
+}
+
+/**
+ * A mutant is killed when the command FAILED against it — a test noticed. A command
+ * that passes means nothing pinned the behaviour, which is the finding.
+ */
+export function verdictFor(commandStatus) {
+  const killed = commandStatus !== 0;
+  return {
+    killed,
+    label: killed ? 'killed' : 'survived',
+    exitCode: killed ? 0 : 1,
+  };
+}
+
+function mutate(argv) {
+  const separator = argv.indexOf('--');
+  const flags = separator === -1 ? argv : argv.slice(0, separator);
+  const command = separator === -1 ? [] : argv.slice(separator + 1);
+
+  const valueOf = (name) => {
+    const at = flags.indexOf(name);
+    return at === -1 ? undefined : flags[at + 1];
+  };
+  const target = flags.find((token) => !token.startsWith('--') &&
+    flags[flags.indexOf(token) - 1] !== '--find' &&
+    flags[flags.indexOf(token) - 1] !== '--replace');
+  const find = valueOf('--find');
+  const replace = valueOf('--replace') ?? '';
+
+  if (!target) fail('mutate needs a file: keel mutate <file> --find <literal> --replace <literal> -- <command>');
+  if (find === undefined) fail('mutate needs --find <literal>');
+  if (!command.length) fail('mutate needs a command after `--` to run against the mutation');
+
+  const file = join(ROOT, target);
+  if (!existsSync(file)) fail(`no such file: ${target}`);
+
+  const original = readFileSync(file, 'utf8');
+  const plan = planMutation({ text: original, find, replace });
+  if (!plan.ok) {
+    const explain = {
+      'empty-find': '--find cannot be empty',
+      'not-found': `--find string does not occur in ${target} — nothing to mutate`,
+      'ambiguous': `--find string occurs ${plan.count} times in ${target}; it must occur exactly once, or the mutation tests something other than what you meant`,
+    };
+    fail(`${explain[plan.reason]}\n       Nothing was written.`);
+  }
+
+  // Outside the repository on purpose: a `git clean` between mutation and restore
+  // must not be able to defeat the snapshot.
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'keel-mutate-'));
+  const snapshot = join(snapshotDir, target.split('/').pop());
+  writeFileSync(snapshot, original);
+
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    writeFileSync(file, readFileSync(snapshot, 'utf8'));
+    if (readFileSync(file, 'utf8') !== original) {
+      process.stderr.write(`keel: RESTORE FAILED for ${target}. The original is at ${snapshot} — recover it by hand before doing anything else.\n`);
+      process.exit(2);
+    }
+    restored = true;
+    rmSync(snapshotDir, { recursive: true, force: true });
+  };
+  // Even an interrupted run puts the file back.
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => { restore(); process.exit(130); });
+
+  let status;
+  try {
+    writeFileSync(file, plan.mutated);
+    process.stdout.write(`keel mutate — ${target}\n  ${JSON.stringify(find)} -> ${JSON.stringify(replace)}\n  running: ${command.join(' ')}\n\n`);
+    status = spawnSync(command[0], command.slice(1), { cwd: ROOT, stdio: 'inherit' }).status ?? 1;
+  } finally {
+    restore();
+  }
+
+  const verdict = verdictFor(status);
+  process.stdout.write(
+    verdict.killed
+      ? `\nMUTANT KILLED — the command failed against the mutation, so a test caught it.\n  ${target} restored, verified byte-identical.\n`
+      : `\nMUTANT SURVIVED — the command passed against the mutation. Nothing pins this behaviour: it is a missing test, or an equivalent mutant deserving a reasoned disable.\n  ${target} restored, verified byte-identical.\n`,
+  );
+  process.exitCode = verdict.exitCode;
+}
+
 // ---------------------------------------------------------------- ledger
 
 function ledger(argv) {
@@ -753,6 +853,7 @@ if (invokedAsCommand) switch (command) {
   case 'model': model(); break;
   case 'unknowns': unknowns(argv); break;
   case 'mutation': mutation(argv); break;
+  case 'mutate': mutate(argv); break;
   case 'ledger': ledger(argv); break;
   case 'doctor': doctor(); break;
   default:
@@ -764,6 +865,8 @@ if (invokedAsCommand) switch (command) {
   keel model                  check MENTAL_MODEL.md is present, complete, and short
   keel unknowns [--json]      every recorded UNKNOWN, with how long it has gone unanswered
   keel mutation [--json]      mutation score per surface, against the configured threshold
+  keel mutate <file> --find <s> --replace <s> -- <cmd>
+                              apply one transient mutation, run <cmd>, restore and verify
   keel ledger <phase> <note>  append a dated entry to .keel/ledger.md
   keel doctor                 check the install is intact
 

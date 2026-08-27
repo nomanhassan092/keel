@@ -19,11 +19,13 @@ dependency-free engine (`scripts/keel.mjs`) that computes the facts the skills a
 on. The skills persuade; the engine measures. Nothing here executes in production —
 its blast radius is the quality of *other* repos.
 
-> UNKNOWN: the release discipline. Consuming repos vendor `scripts/keel.mjs` (the
-> plugin's copy is the source of truth), but nothing records how a version bump
-> propagates: who re-vendors, when, and whether 0.x versions may break the contract
-> format, the ledger format, or `.keel/config.json`. The first consuming repo
-> (oh_bear) already has a vendored copy that this question decides how to update.
+**Release and re-vendor.** The plugin's `scripts/keel.mjs` is the source of truth;
+each consuming repo holds a vendored copy. A change ships as a plugin version bump,
+and each consumer re-vendors in **its own commit** — never folded into a feature
+change, so "the engine moved" is always its own reviewable line in history. Formats
+(contract, ledger, `.keel/config.json`) stay backward-compatible across 0.x: a
+consumer running an older vendored engine against newer files, or the reverse, must
+not break. Answered 2026-08-27.
 
 > UNKNOWN: the audience beyond VisionX. `license: UNLICENSED` and a private repo say
 > internal; the README's tone says eventually public. This decides how much
@@ -59,9 +61,14 @@ read and still violated twice in one session).
 1. **The engine stays one dependency-free file.** Vendorability is the deployment
    model; a second file or an npm dependency breaks every consuming repo's plain
    clone. *Enforced by:* nothing but this sentence.
-2. **The engine only reads; skills only instruct; the operator decides.** `keel.mjs`
-   never edits source, never commits, never lowers a threshold. Its writes are
-   confined to `.keel/` (ledger). *Enforced by:* convention only.
+2. **The engine never persists an edit to source.** A mutation applied to witness
+   RED is restored before exit and verified byte-identical; everything else it
+   writes is confined to `.keel/`. It never commits and never lowers a threshold —
+   skills instruct, the operator decides. *Amended 2026-08-27:* this read "never
+   edits source", which `keel mutate` would have broken. The protection wanted is
+   against edits that *survive* the command, not against the transient one whose
+   whole purpose is proving a test can fail. *Enforced by:* convention, plus
+   `mutate`'s own restore-and-verify.
 3. **Exit codes are the API.** Skills and CI branch on them (`contracts --open`
    non-zero on an unreasoned `[~]`/`[!]`; `doctor` non-zero on a broken install).
    Changing one silently breaks consumers that cannot read prose.

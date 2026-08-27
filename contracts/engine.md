@@ -75,7 +75,7 @@ output — the whole point of the command.
 
 ## Ledger
 
-- [ ] an entry needs a known phase (contract, plan, tdd, verify, review, note) and a non-empty note; anything else fails with the accepted list
+- [ ] an entry needs a known phase (contract, plan, tdd, verify, review, note) and a non-empty note; an unknown phase, or a phase with no note, fails with the accepted list — *reworded 2026-08-27: this said "anything else fails", which bare `keel ledger` listing entries contradicts*
 - [ ] the ledger file and `.keel/` directory are created on first write, seeded with the append-only header
 - [ ] entries append — an existing ledger is never truncated or reordered
 
@@ -84,6 +84,52 @@ output — the whole point of the command.
 - [ ] a missing config, contracts directory, `test`/`lint` command, surface path, or mental model each surface as their own FAIL line
 - [ ] stale unknowns fail doctor with a pointer at `keel unknowns`
 - [ ] exit code is non-zero exactly when any FAIL was printed — CI's single wire to "is the install intact"
+
+## Witnessing RED without losing work
+
+`keel mutate <file> --find <literal> --replace <literal> -- <command>` applies one
+transient mutation, runs a command against it, and restores the file. It exists
+because the tdd skill's prose instruction to restore from a copy was read and still
+violated twice in one session (mental model §2, §6): when something must *always*
+happen, it belongs in the engine.
+
+- [x] a `--find` string occurring exactly once is applied, the command run against the mutated file, and the file restored byte-for-byte before any verdict is printed
+- [x] a `--find` string occurring more than once is refused **before anything is written**, naming the count — an ambiguous mutation silently tests something other than what was meant
+- [x] a `--find` string that does not occur at all is refused the same way
+- [x] the file is restored when the command fails, and when the command crashes
+- [x] restoration is verified against the snapshot; a file that does not match afterwards is a hard error naming the snapshot path, never a silent partial restore
+- [x] the snapshot is taken from the **working tree**, so uncommitted edits in the mutated file survive — the failure `git checkout <file>` caused twice on 2026-08-26
+- [x] the snapshot is written outside the repository, so a `git clean` between mutation and restore cannot defeat it
+- [x] the exit code carries the verdict: zero when the command failed (the mutant was killed — a test caught it), non-zero when the command passed (the mutant survived — behaviour nothing pins)
+- [x] the verdict is printed in those words, so a passing command is never mistaken for a passing gate
+- [x] a missing file, or a command that cannot be run, fails before the file is touched
+- [x] no mutation is left behind by any path through the command — the property the whole command exists to guarantee
+
+## Doctor: the harness holds itself to its own rules
+
+- [ ] a script named in `config.commands` that exists in the repo and has no test file covering it is reported by name — invariant 5, made mechanical rather than remembered
+- [ ] that report is a **warning, not a FAIL**: it does not change doctor's exit code, because an untested gate is a debt to schedule rather than a broken install
+- [ ] a command naming no in-repo script (`pnpm test`, `nx affected -t test`) reports nothing, rather than guessing at a filename
+- [ ] an unset `review.model` is reported with its consequence — review falls back to a self-pass, and an author reviewing their own work reads their intentions back into it
+
+## Linting the contract itself
+
+`contracts --lint` catches nodes that are not nodes: the gap-markers that look like
+work queue entries but that no single test could ever prove.
+
+- [ ] a node carrying three or more inline-code spans is flagged as naming several functions rather than describing one behaviour
+- [ ] a node longer than the configured word limit is flagged as prose rather than behaviour
+- [ ] findings print with `file:line` so they are clickable, and quote the node
+- [ ] lint findings affect the exit code **only when `--lint` is passed**; without the flag the command's exit code is exactly as it was
+- [ ] a contract whose nodes are all well-formed prints that it found nothing, rather than printing nothing at all
+
+## Ledger entries that can be read back
+
+- [ ] `--domain` and `--nodes` are recorded as structured fields and render as a bracketed prefix before the note
+- [ ] an entry written without those flags renders exactly as it does today — every existing ledger in every consuming repo stays valid (mental model §1: formats stay backward-compatible across 0.x)
+- [ ] entries written before this change parse: an unstructured note yields the same stamp, phase and note, with no fields
+- [ ] `keel ledger --json` emits every entry parsed into stamp, phase, fields and note
+- [ ] `keel ledger` with no arguments lists recent entries instead of failing
 
 ## Not yet contracted
 
