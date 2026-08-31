@@ -142,6 +142,50 @@ uses two.
 - [x] `keel ledger --json` emits every entry parsed into stamp, phase, fields and note
 - [x] `keel ledger` with no arguments lists recent entries instead of failing
 
+## Version, and the vendored copy that goes stale
+
+A consuming repo holds a copy of this engine at `.keel/keel.mjs` so CI works from a
+plain clone (mental model §2). Nothing versioned it until now, so no repo could tell
+a stale copy from a current one, or from one somebody had edited by hand — the fork
+the mental model warns about was undetectable. The engine now declares its own
+version, and `doctor` compares it against whatever is vendored.
+
+Every node here has to survive the copy being **older than this feature**: a 0.2.0
+`.keel/keel.mjs` declares no version at all, and must read as unknown rather than
+crash the command that is trying to help.
+
+Closed 2026-08-31 by `scripts/version.test.mjs`. RED witnessed with `keel mutate`:
+making the byte-equality check unreachable, sliding the behind/forked boundary,
+comparing only the first version component, making `export` mandatory in the version
+regex, reading an unversioned copy as current, dropping the no-vendored-copy guard,
+dropping the absent-manifest guard, and promoting doctor's warning to a FAIL were
+each killed by their own test. Eight mutations, none survived.
+
+- [x] `keel version` prints the version this engine declares, and where it is running from
+- [x] with a vendored copy present it also prints that copy's version and how the two compare
+- [x] `keel version --json` emits the running version, the vendored version, and the comparison, for a CI step that wants to branch on it
+- [x] the version is read out of a file's own source, tolerating either quote style and surrounding whitespace
+- [x] versions order by numeric component rather than lexically, so 0.10.0 is after 0.2.0, and a missing component counts as zero
+- [x] a file declaring no version at all reads as unknown rather than throwing — every vendored copy predating this feature is such a file
+- [x] doctor reports a vendored copy older than the running engine, naming both versions and pointing at the re-vendor
+- [x] doctor reports a vendored copy of unknown version as behind, since a copy predating versioning is by construction older
+- [x] doctor reports a vendored copy declaring the *same* version whose bytes differ as edited by hand — one repo fixed and the engine silently forked
+- [x] doctor reports a vendored copy *newer* than the running engine as a stale plugin rather than a stale repo — the operator updated the checkout and not the plugin they run skills from
+- [x] a repo with no vendored copy at all is reported on not at all: vendoring is for CI, and a repo whose skills run the plugin copy is not misconfigured
+- [x] doctor stays silent when the running engine *is* the vendored copy, which cannot know whether a newer plugin exists
+- [x] `keel version` run *as* the vendored copy says so and names the command that can compare, rather than reporting itself current — a file compared against itself is not evidence, and this is the shortest command an operator in a consuming repo reaches for
+- [x] every one of these is a **warning, never a FAIL**: a stale copy is debt to schedule, and doctor's exit code stays the API it was (invariant 3)
+- [x] doctor reports a plugin manifest beside the running engine whose version disagrees with the engine's own — the release chore now spans two files, and a wrong number here makes every staleness report a lie
+
+## Dispatching at all
+
+Closed 2026-08-31. RED witnessed with `keel mutate`: degrading the symlink-aware
+comparison back to a string compare was killed by the tests that run the engine from
+a temp directory — which is how the bug was found, since macOS puts those behind a
+symlink.
+
+- [x] the engine runs its command when invoked through a **symlinked** path — `/var` against `/private/var` on macOS, or a symlinked checkout. Comparing `argv[1]` to the module URL without resolving symlinks made the engine exit 0 having printed nothing, which is the worst available failure for a tool whose exit code is an API (found 2026-08-31 while testing `keel version` from a consuming repo)
+
 ## Not yet contracted
 
 - [ ] `probe` — stack detection, surface discovery, runner detection; report-only today, and its output shapes the install skill's proposals

@@ -36,7 +36,7 @@ an explicit trigger clause written for natural speech rather than a summary.
 
 ## Decisions, with reasons
 
-**Eight skills, not twenty.** The obvious structure is one skill per setup task — one
+**Nine skills, not twenty.** The obvious structure is one skill per setup task — one
 for the test runner, one for linting, one for architecture boundaries, one per
 framework variant. That is a lot of routing surface for a small number of distinct
 behaviours, and overlapping trigger clauses make dispatch *less* reliable, not more.
@@ -50,6 +50,59 @@ one `bootstrap` skill. It delegates the actual test-writing to `/keel:tdd` rathe
 reimplementing it, because `tdd` already carries the technique backfilling
 specifically needs: those nodes describe behaviour that already exists, so their tests
 pass on the first run and prove nothing until a deliberate mutation says otherwise.
+
+**Stopping at contracts is a flag, not a ninth skill.** *Argued 2026-08-30, decided
+2026-08-31.* Backfilling a repo's behaviour into contracts without writing any tests
+is a real and frequently wanted job — cheap, reversible, and worth doing on its own,
+because it settles the grain and vocabulary of the contract over the whole repo
+before a single test is written to the wrong shape. The question was only whether it
+is its own skill.
+
+The case for a skill was routing: the trigger surface is the description string, and
+a mode buried inside `bootstrap` has no trigger clause of its own, so an operator
+saying "write down what this repo does, do not write tests" has to land on
+`bootstrap` first and the agent then has to remember a flag. A ninth skill was built
+on that argument and then removed, because the argument is answerable and the cost is
+not: the flag's phrasings go straight into `bootstrap`'s own description, which
+costs one clause, while a second skill duplicates four stages of prose that then have
+to be kept in step with the original forever. Duplicated prose does not drift
+loudly — it drifts silently, and the copy that is wrong is the one nobody re-reads.
+
+What settled it is that `--to-contracts` is a **stop condition**, not a different
+job. It removes stages 5, 5b and 6 and changes nothing about the four that remain,
+which is the same shape as `ship --auto` removing confirmations without removing a
+gate. The one thing it genuinely changes is who validates an `[x]`: in a full run
+stage 5 puts every claim under a suite eventually, and with the flag nothing does —
+so the flag carries an explicit rule that the surface's existing suite is run once
+and seen green, or nothing on that surface is marked held.
+
+**Re-vendoring is a skill, and staleness is the engine's.** *Added 2026-08-31.* A
+consuming repo runs a vendored copy of the engine at `.keel/keel.mjs`, and until now
+nothing versioned it: a repo could not tell a stale copy from a current one, or from
+one somebody had edited by hand — which is the fork the mental model warns about,
+undetectable. The split follows the skill-versus-engine rule. **Detecting** staleness
+must always happen, so it is mechanism: the engine declares `KEEL_VERSION`, `keel
+version` prints it against whatever is vendored, and `doctor` warns. **Acting** on it
+is judgment — is that difference a stale copy or somebody's local fix, is the plugin
+itself current, did CI pass under the new engine — so it is prose, in `/keel:update`.
+
+The line that decides it is that nothing in Keel writes an engine. A `keel update`
+command would be an engine that overwrites an engine, which is one accident away from
+the self-update the mental model rules out, and would put the irreversible step
+(flattening a local fix) behind a command with no conversation in front of it. The
+skill instead stops on a fork and sends the fix upstream, where it belongs.
+
+Three consequences worth naming. Byte equality is checked **before** versions, which
+is the only way `forked` — same version, different bytes — is detectable at all, and
+it also keeps a vendored engine silent about its own staleness, since it cannot know
+whether a newer plugin exists. A copy declaring **no** version reads as behind rather
+than as an error, because every copy predating this feature is such a file. And every
+verdict is a **warning**, never a FAIL: a stale copy is debt to schedule, and
+`doctor`'s exit code is an API that CI already branches on (invariant 3).
+
+The cost is a release chore spanning two files — `plugin.json` and the engine's own
+constant. `doctor` warns when they disagree, because a wrong number there makes every
+staleness report a lie.
 
 **Per-domain contract files, not one file.** A single contract file does not survive a
 monorepo: every change touches it, every agent reads all of it, and merge conflicts

@@ -29,7 +29,9 @@ what it has to pass through does.
 `/keel:ship` runs all five in one pass. `/keel:install` wires Keel into a project,
 and `/keel:bootstrap` onboards an existing one — testing strategy, missing test
 runners, contracts backfilled from the behaviour already there, and the resulting
-test backlog.
+test backlog. Pass `--to-contracts` to stop once the behaviour is written
+down, leaving a counted queue instead of a shared intention to test more.
+`/keel:update` re-vendors a project's engine when the plugin has moved on.
 
 Each skill triggers on natural speech, so the arc usually runs without anyone typing
 a slash command: describing a feature enters CONTRACT, asking whether it works
@@ -86,6 +88,7 @@ keel model                  check MENTAL_MODEL.md is present, complete, and shor
 keel unknowns [--json]      every open question, with how long it has gone unanswered
 keel mutation [--json]      mutation score per surface, read from Stryker's report
 keel ledger <phase> <note>  append a dated entry
+keel version [--json]       this engine's version, and how the vendored copy compares
 keel doctor                 check the install is intact
 ```
 
