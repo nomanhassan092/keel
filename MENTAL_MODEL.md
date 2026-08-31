@@ -14,7 +14,7 @@ what it has to pass *through* rather than what it is told. The customer is a
 developer (the **operator**) whose agent writes plausible code and claims green —
 Keel makes the claim impossible without the evidence.
 
-It ships as a Claude Code plugin: eight skills (prose, read by agents) around one
+It ships as a Claude Code plugin: nine skills (prose, read by agents) around one
 dependency-free engine (`scripts/keel.mjs`) that computes the facts the skills act
 on. The skills persuade; the engine measures. Nothing here executes in production —
 its blast radius is the quality of *other* repos.
@@ -80,8 +80,9 @@ read and still violated twice in one session).
 
 ## 4. The shape
 
-Eight skills under `skills/<name>/SKILL.md`, each a phase of one arc; stack
-specifics demoted to `profiles/`. One engine, `scripts/keel.mjs`: a command switch
+Nine skills under `skills/<name>/SKILL.md`: five are the arc, `ship` runs it, and
+`install`, `bootstrap` and `update` are the lifecycle around it. Stack specifics are
+demoted to `profiles/`. One engine, `scripts/keel.mjs`: a command switch
 over pure-ish functions (`probe`, `contracts`, `untested`, `model`, `unknowns`,
 `mutation`, `ledger`, `doctor`) that read the consuming repo's files and print
 facts. It shells out to `git` (blame, diff) and reads Stryker's JSON reports; it
@@ -126,4 +127,9 @@ uncommitted edit in a file being mutated is one habit away from deletion.
 - **No enforcement inside the engine.** It reports and exits non-zero; blocking is
   CI's and the hooks' job in the consuming repo.
 - **No self-update.** A consuming repo's vendored engine changes only when a human
-  re-vendors it.
+  re-vendors it. *Clarified 2026-08-31:* `/keel:update` is that human's tool, and it
+  holds the rule by being operator-invoked only — never from a hook, a session start,
+  or inside another skill — and by landing in its own commit. The engine reports
+  staleness (`keel version`, a `doctor` warning); it never acts on it. Nothing in
+  Keel writes an engine, which is also why re-vendoring is a skill and not a
+  `keel update` command.

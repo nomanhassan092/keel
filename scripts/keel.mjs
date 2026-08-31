@@ -12,13 +12,14 @@
 //   keel unknowns            list every recorded UNKNOWN with its age
 //   keel mutation            read the mutation score from Stryker's report
 //   keel ledger <phase> <note...>   append a dated entry to .keel/ledger.md
+//   keel version             this engine's version, and the vendored copy's
 //   keel doctor              check the install is intact
 //
 // No dependencies. Node >= 18.
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, readdirSync, statSync, mkdirSync, appendFileSync, mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 
@@ -32,6 +33,28 @@ process.stdout.on('error', (error) => {
 
 const ROOT = findRoot(process.cwd());
 const CONFIG_PATH = join(ROOT, '.keel', 'config.json');
+
+// Bump this and .claude-plugin/plugin.json together — doctor warns when they drift,
+// because a wrong number here makes every staleness report a lie.
+export const KEEL_VERSION = '0.3.0';
+
+const ENGINE_PATH = fileURLToPath(import.meta.url);
+
+/**
+ * Two paths reaching the same file. Symlinks are the whole point: on macOS a repo
+ * under /var is really /private/var, and comparing the unresolved strings made the
+ * engine decide it had not been invoked as a command — exiting 0, silently, having
+ * done nothing.
+ */
+function samePath(a, b) {
+  if (!a || !b) return false;
+  try {
+    return realpathSync(a) === realpathSync(b);
+  } catch {
+    return resolve(a) === resolve(b);
+  }
+}
+const VENDORED_PATH = join(ROOT, '.keel', 'keel.mjs');
 
 const STATUS = {
   '[x]': { key: 'held', label: 'held', blurb: 'behaviour holds, proven by a test' },
@@ -987,6 +1010,20 @@ function doctor() {
     problems.push(`${staleQuestions.length} unknown(s) unanswered for more than ${maxAge} days — run \`keel unknowns\``);
   }
 
+  // The vendored copy is what CI runs. Nothing else in doctor looks at it, so a repo
+  // could sit on a fork of the engine indefinitely without anything saying so.
+  for (const warning of vendoredWarnings({
+    runningVersion: KEEL_VERSION,
+    runningSource: readIfPresent(ENGINE_PATH),
+    vendoredSource: readIfPresent(VENDORED_PATH),
+  })) warnings.push(warning);
+
+  const drift = manifestWarning({
+    engineVersion: KEEL_VERSION,
+    manifestVersion: manifestVersionBesideEngine(),
+  });
+  if (drift) warnings.push(drift);
+
   if (existsSync(join(ROOT, '.keel', 'ledger.md'))) {
     const lines = readFileSync(join(ROOT, '.keel', 'ledger.md'), 'utf8').split('\n').filter((l) => l.startsWith('- '));
     notes.push(`ledger: ${lines.length} entries, last was ${lines.at(-1)?.slice(2) ?? 'none'}`);
@@ -1002,12 +1039,136 @@ function doctor() {
   process.exitCode = problems.length ? 1 : 0;
 }
 
+// ---------------------------------------------------------------- version
+
+/**
+ * The version a copy of this engine declares. A vendored copy predating this
+ * feature declares nothing, which is a fact about it rather than an error.
+ */
+export function parseEngineVersion(source) {
+  if (typeof source !== 'string') return null;
+  const match = /(?:export\s+)?const\s+KEEL_VERSION\s*=\s*['"]([^'"]+)['"]/.exec(source);
+  return match ? match[1] : null;
+}
+
+/** Numeric, not lexical: 0.10.0 is after 0.2.0. Missing components count as zero. */
+export function compareVersions(a, b) {
+  const parts = (value) => String(value ?? '').split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const left = parts(a);
+  const right = parts(b);
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const delta = (left[i] ?? 0) - (right[i] ?? 0);
+    if (delta) return delta < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * What the copy at .keel/keel.mjs is, relative to the engine doing the asking.
+ *
+ * Byte equality is checked before versions, which is what makes `forked` detectable
+ * at all — and what keeps the engine silent when it *is* the vendored copy, since a
+ * vendored engine cannot know whether a newer plugin exists.
+ */
+export function vendoredState({ runningVersion, runningSource, vendoredSource, runningIsVendored = false }) {
+  if (typeof vendoredSource !== 'string') return { state: 'none', vendoredVersion: null };
+  const vendoredVersion = parseEngineVersion(vendoredSource);
+  // Running as the vendored copy is not a match, it is an absence of evidence.
+  if (runningIsVendored) return { state: 'self', vendoredVersion };
+  if (typeof runningSource === 'string' && vendoredSource === runningSource) {
+    return { state: 'same', vendoredVersion };
+  }
+  if (vendoredVersion === null) return { state: 'behind', vendoredVersion: null };
+  const order = compareVersions(vendoredVersion, runningVersion);
+  if (order < 0) return { state: 'behind', vendoredVersion };
+  if (order > 0) return { state: 'ahead', vendoredVersion };
+  return { state: 'forked', vendoredVersion };
+}
+
+/** Warnings, never problems: a stale copy is debt to schedule, not a broken install. */
+export function vendoredWarnings({ runningVersion, runningSource, vendoredSource, runningIsVendored = false }) {
+  const { state, vendoredVersion } = vendoredState({ runningVersion, runningSource, vendoredSource, runningIsVendored });
+  const named = vendoredVersion ?? 'from before the engine carried a version';
+  switch (state) {
+    case 'behind':
+      return [`vendored .keel/keel.mjs is ${named}; this engine is ${runningVersion} — re-vendor it in its own commit (/keel:update)`];
+    case 'forked':
+      return [`vendored .keel/keel.mjs claims ${vendoredVersion} but differs from this engine byte-for-byte — somebody edited it by hand, which fixes one repo and silently forks the engine (/keel:update)`];
+    case 'ahead':
+      return [`vendored .keel/keel.mjs is ${vendoredVersion}, ahead of this engine at ${runningVersion} — the plugin is the stale one here, so update it before re-vendoring anything`];
+    default:
+      return [];
+  }
+}
+
+/** The release chore spans two files now. This is the only thing that notices. */
+export function manifestWarning({ engineVersion, manifestVersion }) {
+  if (!manifestVersion || manifestVersion === engineVersion) return null;
+  return `plugin manifest declares ${manifestVersion} but this engine declares ${engineVersion} — one of the two was not bumped, and every staleness report is wrong until they agree`;
+}
+
+function readIfPresent(file) {
+  return existsSync(file) ? readFileSync(file, 'utf8') : null;
+}
+
+/** The manifest beside the running engine. A vendored copy has none, and that is fine. */
+function manifestVersionBesideEngine() {
+  const file = join(dirname(dirname(ENGINE_PATH)), '.claude-plugin', 'plugin.json');
+  const text = readIfPresent(file);
+  if (text === null) return null;
+  try {
+    return JSON.parse(text).version ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function version(argv) {
+  const runningSource = readIfPresent(ENGINE_PATH);
+  const vendoredSource = readIfPresent(VENDORED_PATH);
+  const { state, vendoredVersion } = vendoredState({
+    runningVersion: KEEL_VERSION,
+    runningSource,
+    vendoredSource,
+    runningIsVendored: samePath(ENGINE_PATH, VENDORED_PATH),
+  });
+
+  if (argv.includes('--json')) {
+    process.stdout.write(`${JSON.stringify({
+      running: KEEL_VERSION,
+      vendored: vendoredVersion,
+      state,
+      engine: ENGINE_PATH,
+      vendoredPath: vendoredSource === null ? null : relative(ROOT, VENDORED_PATH),
+    }, null, 2)}\n`);
+    return;
+  }
+
+  process.stdout.write(`keel ${KEEL_VERSION}  (running from ${ENGINE_PATH})\n`);
+  if (state === 'self') {
+    process.stdout.write('  this IS the vendored copy — a file compared against itself proves nothing about\n');
+    process.stdout.write('  whether the plugin has moved on. To find that out, run the plugin\'s engine:\n');
+    process.stdout.write('    node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" version\n');
+    return;
+  }
+  if (state === 'none') {
+    process.stdout.write('  no vendored copy at .keel/keel.mjs — skills run this engine; CI needs a vendored one\n');
+    return;
+  }
+  const label = {
+    same: 'current',
+    behind: 'behind; re-vendor with /keel:update',
+    ahead: 'ahead of this engine; the plugin is the stale one',
+    forked: 'same version, different bytes — edited by hand',
+  }[state];
+  process.stdout.write(`  vendored .keel/keel.mjs: ${vendoredVersion ?? 'no version declared'} — ${label}\n`);
+}
+
 // ---------------------------------------------------------------- dispatch
 
 // Only dispatch when invoked as a command. Importing this module — which the
 // engine's own tests do — must not execute anything.
-const invokedAsCommand =
-  process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const invokedAsCommand = samePath(process.argv[1], ENGINE_PATH);
 
 const [command, ...argv] = process.argv.slice(2);
 if (invokedAsCommand) switch (command) {
@@ -1019,6 +1180,7 @@ if (invokedAsCommand) switch (command) {
   case 'mutation': mutation(argv); break;
   case 'mutate': mutate(argv); break;
   case 'ledger': ledger(argv); break;
+  case 'version': version(argv); break;
   case 'doctor': doctor(); break;
   default:
     process.stdout.write(`keel — the deterministic half of the harness
@@ -1035,6 +1197,7 @@ if (invokedAsCommand) switch (command) {
   keel ledger <phase> <note>  append a dated entry to .keel/ledger.md
                               [--domain <name>] [--nodes <n>] record structured fields
   keel ledger [--json]        read the ledger back
+  keel version [--json]       this engine's version, and how the vendored copy compares
   keel doctor                 check the install is intact
 
 Judgment belongs to the agent. This tool only counts, locates, and records.
