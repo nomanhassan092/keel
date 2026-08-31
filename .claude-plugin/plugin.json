@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "description": "A development harness that steers coding agents toward high-quality software. Behaviour is agreed as a written contract before code exists, built test-first outside-in, proven with real command output rather than claims, reconciled against drift, and adversarially reviewed before it ships.",
   "author": {
-    "name": "VisionX"
+    "name": "Noman Hassan"
   },
   "license": "UNLICENSED",
   "repository": "https://github.com/nomanhassan092/keel"

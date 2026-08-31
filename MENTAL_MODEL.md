@@ -27,9 +27,9 @@ change, so "the engine moved" is always its own reviewable line in history. Form
 consumer running an older vendored engine against newer files, or the reverse, must
 not break. Answered 2026-08-27.
 
-> UNKNOWN: the audience beyond VisionX. `license: UNLICENSED` and a private repo say
-> internal; the README's tone says eventually public. This decides how much
-> backward-compatibility the formats owe strangers.
+> UNKNOWN: the audience beyond the repos it is used in today. `license: UNLICENSED`
+> and a private repo say internal; the README's tone says eventually public. This
+> decides how much backward-compatibility the formats owe strangers.
 
 ## 2. Vocabulary
 
