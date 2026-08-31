@@ -15,7 +15,9 @@ Two things are different about working *on* Keel rather than *with* it:
   simplification has usually been argued already.
 - **Consuming repos vendor the engine.** The plugin's `scripts/keel.mjs` is the
   source of truth; a fix that lands here is invisible to a consuming repo until
-  someone re-vendors its `.keel/keel.mjs`.
+  someone re-vendors its `.keel/keel.mjs` — which is `/keel:update`, in its own
+  commit, once the plugin there has been updated. Bump `KEEL_VERSION` and
+  `.claude-plugin/plugin.json` together; `doctor` warns when they drift.
 
 ## Commands
 

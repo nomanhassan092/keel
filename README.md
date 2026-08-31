@@ -26,16 +26,43 @@ what it has to pass through does.
 | 4 | `/keel:verify` | Is it actually true, and is anything drifting? |
 | 5 | `/keel:review` | What did we miss? |
 
-`/keel:ship` runs all five in one pass. `/keel:install` wires Keel into a project,
-and `/keel:bootstrap` onboards an existing one — testing strategy, missing test
-runners, contracts backfilled from the behaviour already there, and the resulting
-test backlog. Pass `--to-contracts` to stop once the behaviour is written
-down, leaving a counted queue instead of a shared intention to test more.
-`/keel:update` re-vendors a project's engine when the plugin has moved on.
-
 Each skill triggers on natural speech, so the arc usually runs without anyone typing
 a slash command: describing a feature enters CONTRACT, asking whether it works
 enters VERIFY.
+
+`/keel:ship` runs all five in one pass. Three more skills sit outside the arc, for
+getting a project into it and keeping it there:
+
+| Skill | What it does |
+|---|---|
+| `/keel:install` | Wires Keel into a project — surfaces, commands, the mental model, and the steering that holds without anyone remembering it. |
+| `/keel:bootstrap` | Onboards an existing repo: a testing strategy in its own vocabulary, any missing test runners, contracts backfilled from the behaviour already there, and then the resulting test backlog. |
+| `/keel:bootstrap --to-contracts` | The same, stopped once the behaviour is written down. No tests, no runners installed, no CI — a counted queue of `[ ]` nodes instead of a shared intention to test more. |
+| `/keel:update` | Re-vendors a project's engine after the plugin moves on, and stops rather than flatten a local fix. |
+
+**Why `--to-contracts` is worth having.** Charting a repo is cheap and reversible;
+testing it is expensive and load-bearing. Splitting them settles the grain and
+vocabulary of the contract over the whole repo before a single test is written to the
+wrong shape, and turns "we should test more" into a number of open nodes ranked by
+what breaks if they are wrong. The price is that a map is a promise of work, not
+work: the repo is no safer afterwards, only honest about not being safe. The sitting
+that follows is a resume, not a fresh bootstrap — prior stages are detected from what
+is on disk rather than from a stored stage number.
+
+**Why `/keel:update` exists.** A steered project runs a vendored copy of the engine
+at `.keel/keel.mjs`, so CI works from a plain clone. That copy does not move on its
+own and is not supposed to — but nothing used to notice when it had fallen behind, or
+when somebody had edited it in place, which fixes one repo and silently forks the
+engine everywhere else. Now `keel version` and `keel doctor` say so:
+
+```
+warn  vendored .keel/keel.mjs is 0.2.0; this engine is 0.3.0 — re-vendor it in
+      its own commit (/keel:update)
+```
+
+A warning, never a failure — a stale copy is debt to schedule, not a broken install.
+Updating is operator-invoked, never automatic, and lands in its own commit so "the
+engine moved" is always its own reviewable line in history.
 
 ## Install
 
@@ -63,6 +90,8 @@ MENTAL_MODEL.md         what the code cannot tell you — imported by CLAUDE.md
 contracts/<domain>.md   the behavioural contract — the source of truth for "done"
 .keel/config.json       commands and surfaces, every command verified by running it
 .keel/ledger.md         append-only record of which gates each change passed
+.keel/keel.mjs          the vendored engine, so CI runs from a plain clone
+.keel/plans/            what /keel:plan produced, kept beside the work it shaped
 ```
 
 `MENTAL_MODEL.md` holds purpose, vocabulary, invariants, the reasons behind
@@ -87,6 +116,7 @@ keel untested [--json]      source files with no test file anywhere, by surface
 keel model                  check MENTAL_MODEL.md is present, complete, and short
 keel unknowns [--json]      every open question, with how long it has gone unanswered
 keel mutation [--json]      mutation score per surface, read from Stryker's report
+keel mutate <file> …        apply one transient mutation, run a command, restore and verify
 keel ledger <phase> <note>  append a dated entry
 keel version [--json]       this engine's version, and how the vendored copy compares
 keel doctor                 check the install is intact

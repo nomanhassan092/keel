@@ -88,6 +88,31 @@ Then:
 - Add `.keel/ledger.md` and `.keel/plans/` to the repo. They are project history and
   belong in version control — do not gitignore them.
 
+### Vendor the engine, if CI will run it
+
+Skills invoke the plugin's engine directly, so nothing above needs a local copy. CI
+does: a pull-request checkout has no plugin installed, and a workflow step calling
+`${CLAUDE_PLUGIN_ROOT}` there resolves to nothing.
+
+So **if any CI job, hook, or npm script will invoke Keel**, vendor it:
+
+```bash
+cp "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" .keel/keel.mjs
+node .keel/keel.mjs version
+```
+
+Commit it. It is a real dependency of the pipeline, not a build artefact.
+
+If nothing but skills will ever run Keel here, do not create it, and say that you did
+not — an absent vendored copy is a decision, and `doctor` stays silent about it
+precisely so that decision is not nagged at.
+
+Either way, tell the operator the rule that follows: **the copy never moves on its
+own.** `keel doctor` warns once it falls behind the installed plugin, or once it
+declares the same version while differing byte-for-byte — somebody having fixed one
+repo and forked the engine for everyone. `/keel:update` is the way back, in its own
+commit.
+
 ### The mental model
 
 Read `${CLAUDE_PLUGIN_ROOT}/docs/MENTAL-MODEL.md` first. Seven sections, one rule:
@@ -144,7 +169,12 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" doctor
 node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" contracts
 node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" model
 node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" unknowns
+node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" version
 ```
+
+`version` should report the vendored copy as current, or report that there is none
+because you decided against one. Anything else means the copy was made from something
+other than the engine you are running.
 
 Mutation testing is not part of a bare install — it needs tests worth mutating first.
 `/keel:bootstrap` sets it up. If the project already has a real suite, offer it now and
