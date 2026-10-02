@@ -104,6 +104,34 @@ The cost is a release chore spanning two files — `plugin.json` and the engine'
 constant. `doctor` warns when they disagree, because a wrong number there makes every
 staleness report a lie.
 
+**The undeclared gate is an engine command, not a hook recipe.** *Added 2026-10-02.*
+Invariant 1 — no code before contract — was prose for the harness's whole life, and
+prose is what habit beats. Measured on the first consuming repo: of 151 pull requests
+that changed non-test source after contracts landed, 103 touched no contract file at
+all, and 94 of those added tests. The stream running at 14% contract-touching produced
+35 of the 47 defects traced to code written under the harness; the stream at 52%
+produced 10 from the same volume of code.
+
+Three things decide its shape. It compares **parsed nodes**, not changed files,
+because "a file under `contracts/` changed" is satisfied by a whitespace edit — the
+gate would fail open on exactly the diligent-looking pull request it exists to catch.
+It is scoped to the **diff**, which is the answer mutation testing already arrived at
+for the same reason: a gate nobody can pass is switched off inside a week. And it is
+scoped **per surface**, which is not decoration — three of the pull requests it fails
+did touch a contract file, each moving nodes in `api.md` while changing web source
+with no web node, and a file-level check passes all three.
+
+A bug fix is not exempt. A node marked `[x]` that did not hold was drift, so the fix
+moves it through `[!]` to `[x]`. Exempting bug fixes was considered and rejected:
+nothing could then tell a fix from an undeclared behaviour change, since both read as
+source moved and contract still. The escape hatch is a reason — `--exempt` or a
+`Keel-Exempt:` commit trailer — and an empty one is refused, the rule `[~]` already
+lives under.
+
+The engine only reports and exits non-zero; blocking stays CI's and the hook's job in
+the consuming repo (mental model §7), which is why `install` offers the wiring and
+`verify` runs the command.
+
 **Per-domain contract files, not one file.** A single contract file does not survive a
 monorepo: every change touches it, every agent reads all of it, and merge conflicts
 are constant. One file per surface under `contracts/`, each declaring in frontmatter

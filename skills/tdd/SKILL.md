@@ -33,6 +33,18 @@ own work against it.
 If the operator has handed you a bug report rather than a node, the node is
 `[!] <the behaviour that should hold>`; write it, then continue.
 
+Before you leave this phase — and again before the work is committed — the same
+question has an exit code:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" undeclared --base <the branch point>
+```
+
+Non-zero means source changed and no node of that surface moved. The check above is
+judgment and this one is not, which is the point: the instruction to write the node
+first has been read and skipped often enough to be measured — 103 of 151 behaviour
+pull requests on the first repo this ran against, 94 of them adding tests.
+
 ## The loop, per node
 
 Take **one** node. Not a batch. Not "the three related ones".

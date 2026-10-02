@@ -1,6 +1,13 @@
-import { test, describe } from 'node:test';
+import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { lintNode, scriptsNamedIn, untestedTooling } from './keel.mjs';
+
+const ENGINE = join(dirname(fileURLToPath(import.meta.url)), 'keel.mjs');
 
 const node = (text) => ({ text, file: 'contracts/x.md', line: 1 });
 
@@ -103,5 +110,74 @@ describe('untestedTooling — invariant 5, made mechanical', () => {
 
   test('no commands at all is not an error', () => {
     assert.deepEqual(untestedTooling(undefined, { exists, isTested: () => false }), []);
+  });
+});
+
+describe('doctor — a gate installed and never run', () => {
+  let repo;
+
+  function setup({ wiring = null, vendored = null } = {}) {
+    repo = mkdtempSync(join(tmpdir(), 'keel-gatewire-'));
+    mkdirSync(join(repo, '.keel'), { recursive: true });
+    mkdirSync(join(repo, 'contracts'), { recursive: true });
+    writeFileSync(join(repo, 'contracts', 'a.md'), '# A\n\n## G\n\n- [x] a thing holds\n');
+    writeFileSync(join(repo, '.keel', 'config.json'), JSON.stringify({
+      contracts: 'contracts',
+      commands: { lint: 'true', test: 'true' },
+      review: { model: 'fable' },
+    }));
+    writeFileSync(join(repo, 'MENTAL_MODEL.md'), [
+      '# M', '## 1. What this system is for', 'x', '## 2. Vocabulary', 'x',
+      '## 3. Invariants', 'x', '## 4. The shape', 'x', '## 5. Decisions', 'x',
+      '## 6. Sharp edges', 'x', '## 7. What this system deliberately does not do', 'x',
+    ].join('\n'));
+    writeFileSync(join(repo, 'CLAUDE.md'), '@MENTAL_MODEL.md\n');
+    if (wiring) {
+      mkdirSync(join(repo, dirname(wiring.path)), { recursive: true });
+      writeFileSync(join(repo, wiring.path), wiring.text);
+    }
+    if (vendored !== null) writeFileSync(join(repo, '.keel', 'keel.mjs'), vendored);
+    return repo;
+  }
+
+  afterEach(() => rmSync(repo, { recursive: true, force: true }));
+
+  function doctor() {
+    const result = spawnSync('node', [ENGINE, 'doctor'], { cwd: repo, encoding: 'utf8' });
+    return { status: result.status, out: `${result.stdout}${result.stderr}` };
+  }
+
+  test('nothing invoking undeclared is reported, and the report names where it looked', () => {
+    setup();
+    const { out } = doctor();
+    assert.match(out, /warn\s+nothing invokes `undeclared`/);
+    assert.match(out, /\.github\/workflows/);
+  });
+
+  test('it is a warning, never a FAIL', () => {
+    setup();
+    const { status, out } = doctor();
+    assert.equal(status, 0, "doctor's exit code is an API — an unwired gate is debt, not a broken install");
+    assert.doesNotMatch(out, /FAIL\s+nothing invokes/);
+  });
+
+  test('a CI step invoking the gate silences it', () => {
+    setup({ wiring: { path: '.github/workflows/pr.yml', text: 'run: node .keel/keel.mjs undeclared --base origin/main\n' } });
+    assert.doesNotMatch(doctor().out, /nothing invokes `undeclared`/);
+  });
+
+  test('a pre-commit hook invoking the gate silences it', () => {
+    setup({ wiring: { path: '.husky/pre-commit', text: 'node .keel/keel.mjs undeclared --staged\n' } });
+    assert.doesNotMatch(doctor().out, /nothing invokes `undeclared`/);
+  });
+
+  test('a vendored engine predating the gate is not nagged for failing to run it', () => {
+    setup({ vendored: "export const KEEL_VERSION = '0.3.0';\n" });
+    assert.doesNotMatch(doctor().out, /nothing invokes `undeclared`/);
+  });
+
+  test('a vendored engine new enough to carry the gate is nagged', () => {
+    setup({ vendored: "export const KEEL_VERSION = '0.4.0';\n" });
+    assert.match(doctor().out, /nothing invokes `undeclared`/);
   });
 });

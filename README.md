@@ -113,6 +113,8 @@ be misremembered:
 keel probe                  detect stack, package manager, surfaces, candidate commands
 keel contracts [--open]     inventory contract nodes by status
 keel untested [--json]      source files with no test file anywhere, by surface
+keel undeclared             changed behaviour source that no contract node describes
+                            [--base <ref>] [--staged] [--json] [--exempt "<reason>"]
 keel model                  check MENTAL_MODEL.md is present, complete, and short
 keel unknowns [--json]      every open question, with how long it has gone unanswered
 keel mutation [--json]      mutation score per surface, read from Stryker's report

@@ -1,6 +1,6 @@
 {
   "name": "keel",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A development harness that steers coding agents toward high-quality software. Behaviour is agreed as a written contract before code exists, built test-first outside-in, proven with real command output rather than claims, reconciled against drift, and adversarially reviewed before it ships.",
   "author": {
     "name": "Noman Hassan"

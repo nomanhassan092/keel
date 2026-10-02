@@ -27,9 +27,18 @@ change, so "the engine moved" is always its own reviewable line in history. Form
 consumer running an older vendored engine against newer files, or the reverse, must
 not break. Answered 2026-08-27.
 
-> UNKNOWN: the audience beyond the repos it is used in today. `license: UNLICENSED`
-> and a private repo say internal; the README's tone says eventually public. This
-> decides how much backward-compatibility the formats owe strangers.
+**Audience: internal today, public soon.** *Answered 2026-10-02.* Keel runs only in
+repos its author controls right now, but a public release is intended. That decides
+the question above in the stricter direction: the formats owe strangers the same
+compatibility the 0.x rule already promises, and from the first public tag a repo
+that is not ours can be running any older vendored engine against any newer file.
+
+Two consequences worth naming, because they are the ones that bite later. The
+heuristics that were tuned on a single NestJS/React repo (§6) stop being a private
+convenience the moment someone runs Keel on Go or Rails — they need a written
+contract before the release, not after the first stranger files an issue. And
+`UNLICENSED` is now wrong rather than merely cautious; it has to be settled before
+the tag, since a plugin nobody may legally use is not a release.
 
 ## 2. Vocabulary
 
@@ -83,8 +92,8 @@ read and still violated twice in one session).
 Nine skills under `skills/<name>/SKILL.md`: five are the arc, `ship` runs it, and
 `install`, `bootstrap` and `update` are the lifecycle around it. Stack specifics are
 demoted to `profiles/`. One engine, `scripts/keel.mjs`: a command switch
-over pure-ish functions (`probe`, `contracts`, `untested`, `model`, `unknowns`,
-`mutation`, `ledger`, `doctor`) that read the consuming repo's files and print
+over pure-ish functions (`probe`, `contracts`, `untested`, `undeclared`, `model`,
+`unknowns`, `mutation`, `ledger`, `doctor`) that read the consuming repo's files and print
 facts. It shells out to `git` (blame, diff) and reads Stryker's JSON reports; it
 starts no servers and installs nothing.
 
