@@ -154,6 +154,21 @@ If the project is also driven by agents that do not resolve `@` imports, offer a
 `SessionStart` hook that prints the file instead. Offer — an operator who does not
 need it should not carry it.
 
+**The undeclared gate — propose this one, do not merely list it.** `keel undeclared`
+is the only mechanism that makes invariant 1 observable, and it is worth nothing if
+nothing runs it. It reads a diff and parses markdown, so it is far under the
+"fast enough to be worth the interruption" bar the next paragraph sets. Propose both ends:
+a pre-commit hook running `undeclared --staged`, which is fast because it reads a
+diff and parses markdown, and a CI step on the pull request running
+`undeclared --base "origin/$BASE_REF"`. Measure it on the repo's own history first
+and tell the operator the real failure rate before they turn it on — on the first
+repo it was measured against, 106 of 151 behaviour pull requests failed it, which is
+information the operator needs rather than a reason to soften the gate.
+
+If the operator declines, say so plainly and move on — `doctor` will carry a standing
+warning that nothing invokes the gate, which is the honest record of that choice
+rather than a nag.
+
 **Hooks.** Offer, do not impose. A hook that runs the full suite on every file save
 makes an agent miserable and slow. Propose only hooks whose command is fast enough
 to be worth the interruption — a lint on changed files after an edit, a

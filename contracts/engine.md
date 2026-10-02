@@ -111,6 +111,10 @@ happen, it belongs in the engine.
 - [x] that report is a **warning, not a FAIL**: it does not change doctor's exit code, because an untested gate is a debt to schedule rather than a broken install
 - [x] a command naming no in-repo script (`pnpm test`, `nx affected -t test`) reports nothing, rather than guessing at a filename
 - [x] an unset `review.model` is reported with its consequence — review falls back to a self-pass, and an author reviewing their own work reads their intentions back into it
+- [x] doctor reports when nothing in the repo invokes `undeclared` — a gate installed and never run is the failure it exists to prevent, one layer up
+- [x] the warning names the places it looked, so a repo wiring the gate somewhere else can see the alarm is false
+- [x] that report is a warning, never a FAIL, for the same reason the untested-tooling one is
+- [x] a repo whose vendored engine predates the gate is not warned for failing to run it
 
 ## Linting the contract itself
 
@@ -186,8 +190,123 @@ symlink.
 
 - [x] the engine runs its command when invoked through a **symlinked** path — `/var` against `/private/var` on macOS, or a symlinked checkout. Comparing `argv[1]` to the module URL without resolving symlinks made the engine exit 0 having printed nothing, which is the worst available failure for a tool whose exit code is an API (found 2026-08-31 while testing `keel version` from a consuming repo)
 
+## A change no node describes
+
+`untested` finds source with no test. This finds a **change** with no node — the
+failure invariant 1 forbids and nothing until now could see.
+
+Measured on the first consuming repo, 2026-10-02: of 151 pull requests that changed
+non-test source after contracts landed, **103 changed no contract file at all**, and
+**94 of those 103 added tests** — behaviour pinned by a test that no node describes.
+One stream ran at 14% contract-touching across 76 such PRs and produced 35 of the 47
+defects later traced to code written under the harness; a stream at 52% produced 10
+from the same volume of code. The prose said "no code before contract" the whole time.
+
+Closed 2026-10-02 by `scripts/undeclared.test.mjs`. Five of its tests were genuinely
+RED first; the rest covered behaviour written ahead of them, so RED was witnessed with
+`keel mutate` instead — fourteen mutations, all killed: the status comparison in
+`movedNodes`, the test-file, inert and exclude branches of `classifyChange`,
+longest-root-first ordering, contract-to-surface scoping, the empty-reason refusal,
+the verdict condition, the unresolvable-base guard, the git-availability guard, the
+intra-range patch scanner, `--staged` comparing against HEAD, the ungated report line,
+and the tests-changed-alongside line. The engine was verified byte-identical
+afterwards.
+
+The gate is on the **diff**, not the repo — the same answer mutation testing got, for
+the same reason: a gate nobody can pass is switched off inside a week. It reports and
+exits non-zero; blocking stays CI's and the hook's job (mental model §7).
+
+Two rulings the nodes below rest on, both decided 2026-10-02. **Inert files are
+skipped but named**: `kindOf`'s suffix heuristics are a recorded sharp edge (mental
+model §6), and a heuristic that excuses a file from a gate may never do so silently.
+**A bug fix is not exempt**: a node marked `[x]` that did not hold was drift, so the
+fix moves it through `[!]` to `[x]` and the gate passes on that movement. Exempting
+bug fixes instead was rejected because nothing could then tell a fix from an
+undeclared behaviour change — both read as source moved, contract still.
+
+Two nodes below were corrected during TDD, 2026-10-02, when their tests failed and
+the node rather than the code turned out to be wrong. **Files under no surface root
+are not source**: the first wording attributed them to the repo, which made
+`pnpm-lock.yaml`, a README and `.keel/config.json` into behaviour and would have
+failed the gate on a lockfile bump. Surfaces are where a repo has already declared
+its code lives, and a repo configuring none falls back to one surface rooted at `.`,
+so nothing stops being gated by accident — the ungated files are listed either way.
+**Movement is counted across the range, not between its endpoints**: marking a node
+`[!]` and fixing it in the same branch nets to no change endpoint-to-endpoint, which
+is exactly the bug-fix shape the ruling above blesses.
+
+- [x] `undeclared` compares contract nodes at a base ref against the working tree, and reports every surface whose behaviour source changed while none of its own nodes did
+- [x] a node counts as moved when it is added, removed, re-worded, or changes status — editing prose, a heading, or a comment inside a contract file satisfies nothing
+- [x] a node that moved at any commit in the range counts, so marking a node `[!]` and fixing it in one branch is not read as no movement at all
+- [x] a changed source file is attributed to the surface whose `root` contains it, longest root first
+- [x] a file under no surface root is not behaviour source, and is reported as ungated so the omission stays visible
+- [x] a contract file is attributed to a surface by its `surface` or `tests` frontmatter; one naming neither answers for every surface
+- [x] a test file is never changed source — it is the evidence for a node, never the behaviour a node describes
+- [x] a file whose kind is inert is not changed source, and every file skipped that way is named in the report
+- [x] paths matching `undeclared.exclude` in config are not changed source, and are named the same way
+- [x] an `exclude` pattern takes `*` within a path segment and `**` across segments
+- [x] the exit code is non-zero exactly when some surface changed behaviour source and no node of its own moved
+- [x] the report counts the test files that changed in the same diff and says so in those words when no node moved — that pairing is the measured failure, not an inference
+- [x] a diff that flips a node from `[!]` to `[x]` passes, so a bug fix needs no exemption
+- [x] `--exempt "<reason>"` passes, printing the reason in full
+- [x] a `Keel-Exempt: <reason>` trailer on any commit in the range does the same, so the reason survives where a reviewer meets it
+- [x] an exemption carrying no reason is refused, exactly as `[~]` with no reason is
+- [x] `--base <ref>` diffs against that ref; with no flag it reads `undeclared.base`, then `origin/main`
+- [x] `--staged` diffs the index, so a pre-commit hook can run before a commit message exists
+- [x] a base ref git cannot resolve fails with advice naming it — a gate that cannot see the diff never reports green
+- [x] git being unavailable fails the same way rather than exiting zero
+- [x] `--json` emits each surface with its changed files, skipped files, moved nodes, exemption, and verdict
+
+## What a file is, and what carries no behaviour
+
+`kindOf` and the inert set were tuned on one NestJS/React repo and had no tests at
+all until now, while deciding two things: what appears on `untested`'s backlog, and —
+since 2026-10-02 — what `undeclared` lets through its gate without a node. Mental
+model §6 named them a sharp edge; a public release (§1, answered 2026-10-02) turns
+that from a private convenience into something strangers run on stacks this code has
+never seen.
+
+Closed 2026-10-02 by `scripts/untested.test.mjs`, 20 tests. One node was genuinely
+RED — nothing stated the basename collision — and the other seventeen covered
+behaviour that already existed, so RED was witnessed with `keel mutate`: sixteen
+mutations, all killed, the engine verified byte-identical after. The ones worth
+naming, because each would have passed silently before: reading the kind from the
+whole path rather than the basename, ranking `.dto.` above `.service.`, loosening
+`use[A-Z]` to `use`, treating `index` as a substring rather than a prefix, pairing a
+test to its subject by path rather than basename, dropping `fixtures` from the
+excluded segments, and counting comment lines as loc.
+
+The property that makes an unfamiliar stack safe rather than silent: the **default
+kind is `module`, which is not inert**. A Go or Rails repo matches none of these
+suffixes, so everything reads as behaviour — a noisy backlog and an over-strict gate,
+never a quiet miss.
+
+- [x] a filename suffix decides a file's kind, matched on the basename, so a directory named `dto` does not make its contents dtos
+- [x] the first matching suffix wins, so `user.service.dto.ts` is a service
+- [x] a name beginning `use` and a capital letter is a hook, with or without a suffix
+- [x] a `.tsx` or `.jsx` file carrying no other signal is a component
+- [x] a file named `index.*` is a barrel
+- [x] an unrecognised name is a module, which is a gated kind and never an inert one
+- [x] dto, types, constants, barrel, wiring and schema are the inert kinds; every other kind carries behaviour
+- [x] `undeclared` and `untested` read inertness from the same set, so the backlog and the gate cannot disagree
+
+## Pairing a source file with its test
+
+- [x] a source file is paired with a test by basename alone, anywhere in the repo, so a test living far from its subject still counts
+- [x] two source files sharing a basename both read as tested when either one has a test
+- [x] `untested` states that collision in its own output, so the limitation reaches the person reading the backlog
+- [x] a `.d.ts` file is never source
+- [x] a name carrying `.gen.` or `.generated.` is never source
+- [x] a path segment of dist, migrations, test, tests, `__tests__`, `__mocks__`, e2e or fixtures puts a file outside source
+- [x] only the js/ts family of extensions is scanned, so another language reports nothing rather than guessing
+
+## The untested report
+
+- [x] loc counts lines that are neither blank nor a `//` comment
+- [x] files list longest first, capped at 40 per surface, and `--json` carries all of them
+- [x] inert files are counted per surface rather than listed, so the number skipped is always visible
+
 ## Not yet contracted
 
 - [ ] `probe` — stack detection, surface discovery, runner detection; report-only today, and its output shapes the install skill's proposals
-- [ ] `untested` — the `kindOf` suffix heuristics, the INERT exclusions, the basename matching that links a test to its subject (a known sharp edge: same-named files in different directories collide), and the path-segment exclusions
 - [ ] `findRoot` — walks up to the nearest `.keel/config.json` or `.git`, so the engine works from any subdirectory

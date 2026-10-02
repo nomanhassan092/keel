@@ -24,7 +24,18 @@ stopping to fix or report rather than pressing on past a failure:
    wrote. A change that fixes your node and breaks two others is not progress.
 3. **build** — type errors and bundling problems that tests never see.
 4. **e2e**, if configured and the change touches a user-facing path.
-5. **mutation**, if `mutation.gate` is configured — scoped to the files this change
+5. **undeclared** — did this change move a contract node at all?
+
+   ```bash
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/keel.mjs" undeclared --base <the branch point>
+   ```
+
+   Non-zero means behaviour source changed and no node of that surface moved, which
+   is invariant 1 broken — go back to `/keel:change` and write the node, or exempt
+   the change with a reason if it genuinely describes no behaviour. Do not reach for
+   `--exempt` to get a green; the reason is recorded and a reviewer will read it.
+
+6. **mutation**, if `mutation.gate` is configured — scoped to the files this change
    touched. Then read the score off the report rather than the console, so the number
    is a fact and not a recollection:
 

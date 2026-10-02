@@ -8,6 +8,7 @@
 //   keel probe               detect stack, package manager, and candidate commands
 //   keel contracts [--open]  inventory contract nodes by status
 //   keel untested [--json]   source files with no test file anywhere
+//   keel undeclared          changed behaviour source that no contract node describes
 //   keel model               check MENTAL_MODEL.md is present, complete, and short
 //   keel unknowns            list every recorded UNKNOWN with its age
 //   keel mutation            read the mutation score from Stryker's report
@@ -36,7 +37,7 @@ const CONFIG_PATH = join(ROOT, '.keel', 'config.json');
 
 // Bump this and .claude-plugin/plugin.json together — doctor warns when they drift,
 // because a wrong number here makes every staleness report a lie.
-export const KEEL_VERSION = '0.3.0';
+export const KEEL_VERSION = '0.4.0';
 
 const ENGINE_PATH = fileURLToPath(import.meta.url);
 
@@ -175,8 +176,22 @@ export function detectRunner(pkg) {
 
 // ---------------------------------------------------------------- contracts
 
+// The one place a node's shape is written down. The patch scanner in `undeclared`
+// reuses it, so the two can never disagree about what a node is.
+const NODE_LINE = /^(\s*)[-*]\s+(\[[x ~!]\])\s+(.*)$/;
+
 export function parseContract(file) {
-  const text = readFileSync(file, 'utf8');
+  return parseContractText(readFileSync(file, 'utf8'), relative(ROOT, file));
+}
+
+/**
+ * The format, separated from the disk. `parseContract` reads a working-tree file;
+ * this also parses a blob read out of git, which is how a diff's two sides are
+ * compared. Not one regex below has changed in the extraction — `keel.test.mjs`'s
+ * parser tests are the proof, and they are unmodified (mental model §6: whatever
+ * this accepts *is* the contract format, in every consuming repo at once).
+ */
+export function parseContractText(text, file) {
   const nodes = [];
   let frontmatter = {};
 
@@ -196,7 +211,7 @@ export function parseContract(file) {
     const heading = /^#{2,}\s+(.*)$/.exec(line);
     if (heading) { group = heading[1].trim(); return; }
 
-    const node = /^(\s*)[-*]\s+(\[[x ~!]\])\s+(.*)$/.exec(line);
+    const node = NODE_LINE.exec(line);
     if (!node) return;
     const [, indent, marker, rest] = node;
     const status = STATUS[marker];
@@ -206,7 +221,7 @@ export function parseContract(file) {
     const brokenReason = /\((?:broken|regression):\s*([^)]*)\)/i.exec(rest);
 
     nodes.push({
-      file: relative(ROOT, file),
+      file,
       line: index + 1,
       depth: Math.floor(indent.replace(/\t/g, '  ').length / 2),
       group,
@@ -216,7 +231,7 @@ export function parseContract(file) {
     });
   });
 
-  return { file: relative(ROOT, file), frontmatter, nodes };
+  return { file, frontmatter, nodes };
 }
 
 const LINT_MAX_WORDS = 40;
@@ -342,7 +357,7 @@ export function kindOf(path) {
 }
 
 /** Carries no behaviour of its own, so an absent test is not a gap. */
-const INERT = new Set(['dto', 'types', 'constants', 'barrel', 'wiring', 'schema']);
+export const INERT = new Set(['dto', 'types', 'constants', 'barrel', 'wiring', 'schema']);
 
 function untested(argv) {
   const config = loadConfig();
@@ -361,6 +376,10 @@ function untested(argv) {
     testedNames.add(base);
   });
 
+  // Pairing is by basename, so two files of the same name in different directories
+  // share one answer. Counted here rather than left as folklore in the mental model.
+  const basenameCounts = new Map();
+
   const report = [];
   for (const surface of surfaces) {
     const root = join(ROOT, surface.root);
@@ -377,6 +396,7 @@ function untested(argv) {
         if (rel.split(sep).includes(segment)) return;
       }
       const base = (file.split('/').pop() ?? '').replace(SOURCE_EXT, '');
+      basenameCounts.set(base, (basenameCounts.get(base) ?? 0) + 1);
       if (testedNames.has(base)) return;
       const text = readFileSync(file, 'utf8');
       files.push({
@@ -403,6 +423,10 @@ function untested(argv) {
 
   process.stdout.write(`untested source files  (${testFileCount} test files found repo-wide)\n`);
   process.stdout.write(`inert kinds (dto, types, constants, barrels, DI wiring, schema) are excluded — they carry no behaviour\n`);
+  const collisions = [...basenameCounts.values()].filter((count) => count > 1).length;
+  if (collisions) {
+    process.stdout.write(`${collisions} name(s) share a basename across directories — a test for either marks both tested, so this list reads short\n`);
+  }
   for (const entry of report) {
     const total = entry.untested.reduce((sum, f) => sum + f.loc, 0);
     process.stdout.write(`\n  ${entry.surface} (${entry.root}) — ${entry.untested.length} untested, ${total} loc, ${entry.inertSkipped} inert skipped\n`);
@@ -949,6 +973,43 @@ export function untestedTooling(commands, { exists, isTested }) {
   return found;
 }
 
+// Where a repo actually wires a gate. A heuristic over known locations, which is why
+// the warning names them: a repo wiring it elsewhere deserves to see the alarm is false.
+export const GATE_WIRING_PLACES = [
+  '.github/workflows', '.husky', '.git/hooks', '.circleci',
+  '.gitlab-ci.yml', 'package.json', '.keel/config.json', '.claude/settings.json',
+];
+
+/** The version of this engine that first carried `undeclared`. */
+const GATE_SINCE = '0.4.0';
+
+/**
+ * A gate installed and never run is the failure the gate exists to catch, one layer
+ * up — 86 browser tests wired to nothing for three weeks, on the first repo this was
+ * measured against. A warning, never a FAIL: doctor's exit code is an API
+ * (invariant 3), and a repo that chose not to wire it must still reach a clean doctor.
+ */
+export function unwiredGateWarning({ wired, vendoredPresent = false, vendoredVersion = null, places = GATE_WIRING_PLACES }) {
+  if (wired) return null;
+  if (vendoredPresent && (vendoredVersion === null || compareVersions(vendoredVersion, GATE_SINCE) < 0)) return null;
+  return `nothing invokes \`undeclared\` — looked in ${places.join(', ')}. The gate is installed and never runs.`;
+}
+
+/** Every text a wiring place offers, flattened. Directories are read one level deep. */
+function wiringTexts() {
+  const texts = [];
+  for (const place of GATE_WIRING_PLACES) {
+    const full = join(ROOT, place);
+    if (!existsSync(full)) continue;
+    if (statSync(full).isDirectory()) {
+      walk(full, (file) => texts.push(readIfPresent(file) ?? ''), { skip: new Set(['node_modules']) });
+    } else {
+      texts.push(readIfPresent(full) ?? '');
+    }
+  }
+  return texts;
+}
+
 function doctor() {
   const problems = [];
   const notes = [];
@@ -1012,6 +1073,13 @@ function doctor() {
 
   // The vendored copy is what CI runs. Nothing else in doctor looks at it, so a repo
   // could sit on a fork of the engine indefinitely without anything saying so.
+  const gateWarning = unwiredGateWarning({
+    wired: wiringTexts().some((text) => /\bundeclared\b/.test(text)),
+    vendoredPresent: existsSync(VENDORED_PATH),
+    vendoredVersion: parseEngineVersion(readIfPresent(VENDORED_PATH)),
+  });
+  if (gateWarning) warnings.push(gateWarning);
+
   for (const warning of vendoredWarnings({
     runningVersion: KEEL_VERSION,
     runningSource: readIfPresent(ENGINE_PATH),
@@ -1164,6 +1232,285 @@ function version(argv) {
   process.stdout.write(`  vendored .keel/keel.mjs: ${vendoredVersion ?? 'no version declared'} — ${label}\n`);
 }
 
+// ---------------------------------------------------------------- undeclared
+
+// `untested` finds source with no test. This finds a *change* with no node — the
+// failure invariant 1 forbids and nothing until now could see. Measured on the first
+// consuming repo: 103 of 151 post-contract behaviour pull requests changed no
+// contract file at all, and 94 of those added tests.
+
+const NODE_KEY_SEP = ' ';
+
+/** A node's identity for "did it move". Re-wording is a removal plus an addition. */
+export function nodeKey(node) {
+  return `${node.file}${NODE_KEY_SEP}${node.text}`;
+}
+
+/**
+ * Added, removed, or status-changed. Prose, headings and comments inside a contract
+ * file are not nodes, so editing them moves nothing — which is the whole reason this
+ * compares parsed nodes rather than changed files.
+ */
+export function movedNodes(before, after) {
+  const was = new Map(before.map((node) => [nodeKey(node), node]));
+  const now = new Map(after.map((node) => [nodeKey(node), node]));
+
+  const added = after.filter((node) => !was.has(nodeKey(node)));
+  const removed = before.filter((node) => !now.has(nodeKey(node)));
+  const changed = after.filter((node) => {
+    const previous = was.get(nodeKey(node));
+    return previous && previous.status !== node.status;
+  });
+  return { added, removed, changed };
+}
+
+/**
+ * Nodes added or removed at any commit in a range, read off `git log -p`.
+ *
+ * Comparing the two endpoints alone misses the shape the contract explicitly blesses:
+ * marking a node `[!]` and fixing it in the same branch leaves the file identical at
+ * both ends, so endpoint comparison reads it as no movement at all — which would fail
+ * the gate on precisely the disciplined bug fix.
+ */
+export function movedInPatch(patch, { contractsDir = 'contracts' } = {}) {
+  const moved = [];
+  let file = null;
+  for (const line of String(patch ?? '').split('\n')) {
+    const header = /^\+\+\+ b\/(.*)$/.exec(line);
+    if (header) { file = header[1].trim(); continue; }
+    if (!file || !file.startsWith(`${contractsDir}/`) || file.endsWith('README.md')) continue;
+    if (!/^[+-]/.test(line) || /^(\+\+\+|---)/.test(line)) continue;
+    const node = NODE_LINE.exec(line.slice(1));
+    if (!node || !STATUS[node[2]]) continue;
+    moved.push({ file, status: STATUS[node[2]].key, text: node[3].trim() });
+  }
+  return moved;
+}
+
+/** Longest root first, so `apps/web` wins over `apps` in a monorepo. */
+export function attributeToSurface(path, surfaces) {
+  const ranked = [...surfaces].sort((a, b) => (b.root ?? '').length - (a.root ?? '').length);
+  for (const surface of ranked) {
+    const root = (surface.root ?? '').replace(/\/+$/, '');
+    if (!root || root === '.') return surface.name;
+    if (path === root || path.startsWith(`${root}/`)) return surface.name;
+  }
+  return null;
+}
+
+/**
+ * Which contract file answers for which surface. Frontmatter `surface` or `tests`
+ * pointing into a surface's root ties it there; a contract naming neither is
+ * repo-wide and answers for every surface.
+ */
+export function contractCoversSurface(frontmatter, surface) {
+  const root = (surface.root ?? '').replace(/\/+$/, '');
+  const claims = [frontmatter?.surface, frontmatter?.tests].filter(Boolean);
+  if (!claims.length) return true;
+  if (!root || root === '.') return true;
+  return claims.some((claim) => claim === root || claim.startsWith(`${root}/`));
+}
+
+/** Enough glob for `exclude`: `*` within a segment, `**` across segments. */
+export function matchesGlob(path, pattern) {
+  const ANY_DEPTH = '';
+  const ANY = '';
+  const escaped = pattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\//g, ANY_DEPTH)
+    .replace(/\*\*/g, ANY)
+    .replace(/\*/g, '[^/]*')
+    .replace(new RegExp(ANY_DEPTH, 'g'), '(?:.*\\/)?')
+    .replace(new RegExp(ANY, 'g'), '.*');
+  return new RegExp(`^${escaped}$`).test(path);
+}
+
+/** What a changed path is, which decides whether it demands a node. */
+export function classifyChange(path, { contractsDir = 'contracts', exclude = [] } = {}) {
+  if (path === contractsDir || path.startsWith(`${contractsDir}/`)) return 'contract';
+  if (TEST_FILE.test(path)) return 'test';
+  if (exclude.some((pattern) => matchesGlob(path, pattern))) return 'excluded';
+  if (INERT.has(kindOf(path))) return 'inert';
+  return 'source';
+}
+
+/**
+ * An exemption is a reason or it is nothing — the rule `[~]` already lives under.
+ * Returns the reason, null when none was offered, and throws when one was offered
+ * empty.
+ */
+export function exemptionFrom({ flag = null, messages = [] } = {}) {
+  if (flag !== null && flag !== undefined) {
+    const reason = String(flag).trim();
+    if (!reason) throw new Error('--exempt needs a reason: an exemption nobody can read is a silent drop');
+    return { reason, via: '--exempt' };
+  }
+  for (const message of messages) {
+    const trailer = /^[ \t]*Keel-Exempt:[ \t]*(.*)$/mi.exec(message ?? '');
+    if (!trailer) continue;
+    const reason = trailer[1].trim();
+    if (!reason) throw new Error('a Keel-Exempt: trailer needs a reason: an exemption nobody can read is a silent drop');
+    return { reason, via: 'Keel-Exempt trailer' };
+  }
+  return null;
+}
+
+/** Non-zero exactly when a surface changed behaviour source and none of its nodes moved. */
+export function undeclaredVerdict(surfaces) {
+  return surfaces.some((surface) => surface.source.length > 0 && surface.moved === 0) ? 1 : 0;
+}
+
+function gitOut(args, { allowFail = false } = {}) {
+  try {
+    return execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (error) {
+    if (allowFail) return null;
+    throw error;
+  }
+}
+
+function undeclared(argv) {
+  const config = loadConfig();
+  const options = config?.undeclared ?? {};
+  const contractsDir = config?.contracts ?? 'contracts';
+  const surfaceList = config?.surfaces?.length ? config.surfaces : [{ name: 'repo', root: '.' }];
+
+  const staged = argv.includes('--staged');
+  const wantJson = argv.includes('--json');
+  const base = argv.includes('--base')
+    ? argv[argv.indexOf('--base') + 1]
+    : (staged ? 'HEAD' : (options.base ?? 'origin/main'));
+  const exemptFlag = argv.includes('--exempt') ? (argv[argv.indexOf('--exempt') + 1] ?? '') : null;
+
+  if (gitOut(['rev-parse', '--git-dir'], { allowFail: true }) === null) {
+    fail('git is not available here, so the diff cannot be read. A gate that cannot see the diff must never report green.');
+  }
+  if (gitOut(['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { allowFail: true }) === null) {
+    fail(`cannot resolve base ref '${base}'. Pass --base <ref>, or set undeclared.base in .keel/config.json.`);
+  }
+
+  let exemption = null;
+  try {
+    const messages = staged
+      ? []
+      : (gitOut(['log', `${base}..HEAD`, '--format=%B%x1e'], { allowFail: true }) ?? '').split('');
+    exemption = exemptionFrom({ flag: exemptFlag, messages });
+  } catch (error) {
+    fail(error.message);
+  }
+
+  const changed = (staged
+    ? gitOut(['diff', '--cached', '--name-only'])
+    : gitOut(['diff', '--name-only', base])
+  ).split('\n').map((line) => line.trim()).filter(Boolean);
+
+  const exclude = options.exclude ?? [];
+  const buckets = { source: [], test: [], inert: [], excluded: [], contract: [] };
+  for (const path of changed) buckets[classifyChange(path, { contractsDir, exclude })].push(path);
+
+  // Both sides of every contract file the diff could have touched, parsed as nodes.
+  const atBase = [];
+  const atHead = [];
+  const contractFiles = new Set();
+  for (const line of (gitOut(['ls-tree', '-r', '--name-only', base, '--', contractsDir], { allowFail: true }) ?? '')
+    .split('\n').map((entry) => entry.trim()).filter(Boolean)) contractFiles.add(line);
+  walk(join(ROOT, contractsDir), (file) => {
+    if (file.endsWith('.md') && !file.endsWith('README.md')) contractFiles.add(relative(ROOT, file));
+  });
+
+  const frontmatterByFile = new Map();
+  for (const file of contractFiles) {
+    if (file.endsWith('README.md') || !file.endsWith('.md')) continue;
+    const beforeText = gitOut(['show', `${base}:${file}`], { allowFail: true });
+    const afterText = staged
+      ? gitOut(['show', `:${file}`], { allowFail: true })
+      : (existsSync(join(ROOT, file)) ? readFileSync(join(ROOT, file), 'utf8') : null);
+    if (beforeText !== null) atBase.push(...parseContractText(beforeText, file).nodes);
+    if (afterText !== null) {
+      const parsed = parseContractText(afterText, file);
+      atHead.push(...parsed.nodes);
+      frontmatterByFile.set(file, parsed.frontmatter);
+    }
+  }
+
+  const moved = movedNodes(atBase, atHead);
+  const inRange = staged
+    ? []
+    : movedInPatch(gitOut(['log', '-p', '--format=', `${base}..HEAD`, '--', contractsDir], { allowFail: true }), { contractsDir });
+  const movedAll = [...moved.added, ...moved.removed, ...moved.changed, ...inRange];
+
+  const report = surfaceList.map((surface) => {
+    const mine = (paths) => paths.filter((path) => attributeToSurface(path, surfaceList) === surface.name);
+    const answered = movedAll.filter((node) =>
+      contractCoversSurface(frontmatterByFile.get(node.file) ?? {}, surface));
+    return {
+      name: surface.name,
+      root: surface.root,
+      source: mine(buckets.source),
+      tests: mine(buckets.test),
+      inert: mine(buckets.inert),
+      excluded: mine(buckets.excluded),
+      moved: answered.length,
+    };
+  });
+
+  // A file under no surface root is repo furniture — a lockfile, CI, a README. Surfaces
+  // are where the repo has already said its code lives; a repo configuring none falls
+  // back to one rooted at '.', so nothing stops being gated by accident.
+  const ungated = buckets.source.filter((path) => attributeToSurface(path, surfaceList) === null);
+
+  const failing = report.filter((surface) => surface.source.length > 0 && surface.moved === 0);
+  const exitCode = exemption ? 0 : undeclaredVerdict(report);
+
+  if (wantJson) {
+    process.stdout.write(`${JSON.stringify({
+      base: staged ? '(index)' : base,
+      surfaces: report,
+      ungated,
+      moved: { added: moved.added.length, removed: moved.removed.length, changed: moved.changed.length, withinRange: inRange.length },
+      exemption,
+      verdict: exitCode === 0 ? 'pass' : 'fail',
+    }, null, 2)}\n`);
+    process.exitCode = exitCode;
+    return;
+  }
+
+  process.stdout.write(`undeclared — behaviour that changed with no node to describe it  (against ${staged ? 'the index' : base})\n\n`);
+  const withinRange = inRange.length && !moved.added.length && !moved.removed.length && !moved.changed.length
+    ? '  (nothing moved between the endpoints, but a node moved within the range)\n' : '';
+  process.stdout.write(`  nodes moved: ${moved.added.length} added, ${moved.removed.length} removed, ${moved.changed.length} status-changed\n${withinRange}\n`);
+
+  for (const surface of report) {
+    if (!surface.source.length && !surface.inert.length && !surface.excluded.length) {
+      process.stdout.write(`  ${surface.name} (${surface.root}) — no behaviour source changed\n`);
+      continue;
+    }
+    const undeclaredHere = surface.source.length > 0 && surface.moved === 0;
+    process.stdout.write(`  ${surface.name} (${surface.root}) — ${undeclaredHere ? 'no contract node moved' : 'ok'}\n`);
+    for (const path of surface.source) process.stdout.write(`      ${path}\n`);
+    if (undeclaredHere && surface.tests.length) {
+      process.stdout.write(`    ${surface.tests.length} test file(s) changed in the same diff — behaviour pinned by a test no node describes\n`);
+    }
+    for (const path of surface.inert) process.stdout.write(`    skipped as inert (${kindOf(path)}): ${path}\n`);
+    for (const path of surface.excluded) process.stdout.write(`    skipped by undeclared.exclude: ${path}\n`);
+  }
+
+  for (const path of ungated) process.stdout.write(`  ungated — under no surface root: ${path}\n`);
+
+  if (exemption) {
+    process.stdout.write(`\n  EXEMPT via ${exemption.via}: ${exemption.reason}\n`);
+    process.stdout.write('  The reason is the record. Nothing here judged whether it is a good one.\n');
+  } else if (failing.length) {
+    process.stdout.write(`\n  ${failing.length} surface(s) changed behaviour with no contract node moved.\n`);
+    process.stdout.write('  Write the node first (/keel:change), or exempt it with a reason:\n');
+    process.stdout.write('    keel undeclared --exempt "<why this change describes no behaviour>"\n');
+  } else {
+    process.stdout.write('\n  every surface that changed behaviour moved a node.\n');
+  }
+
+  process.exitCode = exitCode;
+}
+
 // ---------------------------------------------------------------- dispatch
 
 // Only dispatch when invoked as a command. Importing this module — which the
@@ -1175,6 +1522,7 @@ if (invokedAsCommand) switch (command) {
   case 'probe': probe(); break;
   case 'contracts': contracts(argv); break;
   case 'untested': untested(argv); break;
+  case 'undeclared': undeclared(argv); break;
   case 'model': model(); break;
   case 'unknowns': unknowns(argv); break;
   case 'mutation': mutation(argv); break;
@@ -1189,6 +1537,8 @@ if (invokedAsCommand) switch (command) {
   keel contracts [--open]     inventory contract nodes by status (--json for machine output)
   keel contracts --lint       flag nodes too coarse for one test to prove
   keel untested [--json]      source files with no test file anywhere, by surface
+  keel undeclared [--base <ref>] [--staged] [--json] [--exempt "<reason>"]
+                              changed behaviour source that no contract node describes
   keel model                  check MENTAL_MODEL.md is present, complete, and short
   keel unknowns [--json]      every recorded UNKNOWN, with how long it has gone unanswered
   keel mutation [--json]      mutation score per surface, against the configured threshold
